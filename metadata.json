@@ -1,0 +1,6 @@
+{
+  "name": "QuietCue",
+  "description": "Privacy-first interview recording, automated insight extraction, on-device searchable knowledge vault, and real-time AI candidate co-pilot with instant camouflage mode.",
+  "requestFramePermissions": ["microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

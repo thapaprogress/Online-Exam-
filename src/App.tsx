@@ -1,0 +1,1623 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  BookOpen,
+  Check,
+  EyeOff,
+  FolderClock,
+  Mic,
+  Radio,
+  Shield,
+  X,
+} from 'lucide-react';
+import type {
+  ActiveNavTab,
+  AnswerStyle,
+  AudioCaptureMode,
+  AutoScrollSpeed,
+  InterviewSession,
+  KnowledgeChunk,
+  KnowledgeSourceType,
+  LiveCueItem,
+  SpeakerRole,
+  StarStory,
+  TranscriptEntry,
+  UserPreferences,
+  VaultExportBundle,
+} from './types';
+import {
+  DEFAULT_PREFERENCES,
+  deleteChunk,
+  deleteSessionAndChunks,
+  exportVaultData,
+  getAllChunks,
+  getAllSessions,
+  getPreferences,
+  importVaultData,
+  saveChunk,
+  saveChunks,
+  savePreferences,
+  saveSession,
+  wipeAllVaultData,
+} from './services/vaultDb';
+import {
+  analyzeInterviewTranscript,
+  embedTexts,
+  extractDocumentToChunks,
+  streamAnswerCue,
+  transcribeAudioFile,
+} from './services/api';
+import {
+  buildPendingChunksFromSession,
+  createId,
+  detectInterviewQuestion,
+  formatDuration,
+  formatTranscriptForPrompt,
+  getRecentInterviewerUtterance,
+  parseRawTranscript,
+  searchKnowledgeVault,
+} from './services/ragEngine';
+import {
+  listAudioInputDevices,
+  startDualAudioCapture,
+  type ActiveAudioCapture,
+  type AudioInputDeviceOption,
+  type TabAudioStatus,
+} from './services/audioCapture';
+import { LiveStudio } from './components/LiveStudio';
+import { SessionsView } from './components/SessionsView';
+import { KnowledgeVaultView } from './components/KnowledgeVaultView';
+import { PrivacySettingsView } from './components/PrivacySettingsView';
+import { CamouflageOverlay } from './components/CamouflageOverlay';
+import { HeadlessOverlayContent } from './components/HeadlessOverlayContent';
+import { useDocumentPiP } from './hooks/useDocumentPiP';
+
+const DEFAULT_TITLE = 'QuietCue — Private Interview Co-Pilot';
+const CLOAKED_FAVICON_URI =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/%3E%3Cpolyline points='14 2 14 8 20 8'/%3E%3Cline x1='8' y1='13' x2='16' y2='13'/%3E%3Cline x1='8' y1='17' x2='13' y2='17'/%3E%3C/svg%3E";
+const BRAND_FAVICON_URI =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect width='24' height='24' rx='6' fill='%230B0F17'/%3E%3Crect x='5' y='9' width='2.5' height='6' rx='1.25' fill='%233B82F6'/%3E%3Crect x='10.75' y='5.5' width='2.5' height='13' rx='1.25' fill='%23F1F5F9'/%3E%3Crect x='16.5' y='8' width='2.5' height='8' rx='1.25' fill='%2360A5FA'/%3E%3C/svg%3E";
+
+function setDocumentFavicon(href: string) {
+  let link = document.querySelector<HTMLLinkElement>("link[rel~='icon']");
+  if (!link) {
+    link = document.createElement('link');
+    link.rel = 'icon';
+    document.head.appendChild(link);
+  }
+  link.href = href;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => resolve(null), ms);
+    promise
+      .then((val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      })
+      .catch(() => {
+        window.clearTimeout(timer);
+        resolve(null);
+      });
+  });
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveNavTab>('studio');
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [isBooting, setIsBooting] = useState(true);
+
+  // Local IndexedDB State
+  const [sessions, setSessions] = useState<InterviewSession[]>([]);
+  const [chunks, setChunks] = useState<KnowledgeChunk[]>([]);
+  const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
+
+  // Discreet, Headless & Floating Overlay State
+  const initialQuery =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const isElectronDesktop = initialQuery?.get('desktop') === '1';
+  const [camouflageActive, setCamouflageActive] = useState(false);
+  const [headlessMode, setHeadlessMode] = useState(
+    () => initialQuery?.get('mode') === 'headless'
+  );
+
+  // Audio Devices State
+  const [audioDevices, setAudioDevices] = useState<AudioInputDeviceOption[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
+
+  // Live Studio State (preserved across view switches & camouflage mode)
+  const [isRecording, setIsRecording] = useState(false);
+  const [isConnecting, setIsConnecting] = useState(false);
+  const [isFinalizing, setIsFinalizing] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [hasTabAudio, setHasTabAudio] = useState(false);
+  const [tabAudioStatus, setTabAudioStatus] = useState<TabAudioStatus>('mic_only');
+  const [interviewerSpeaking, setInterviewerSpeaking] = useState(false);
+  const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
+  const [sessionMeta, setSessionMeta] = useState({
+    title: '',
+    company: '',
+    role: '',
+    interviewStage: '',
+  });
+  const [liveTranscript, setLiveTranscript] = useState<TranscriptEntry[]>([]);
+  const [interimText, setInterimText] = useState('');
+  const [liveWarning, setLiveWarning] = useState<string | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [cues, setCues] = useState<LiveCueItem[]>([]);
+
+  // Import / Upload progress state
+  const [uploadStatus, setUploadStatus] = useState<{
+    active: boolean;
+    step: string;
+    error: string | null;
+  }>({ active: false, step: '', error: null });
+
+  // Brief non-intrusive toast
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Refs to prevent stale closures inside audio/WebSocket/keyboard callbacks
+  const captureRef = useRef<ActiveAudioCapture | null>(null);
+  const micWsRef = useRef<WebSocket | null>(null);
+  const tabWsRef = useRef<WebSocket | null>(null);
+  const hasTabAudioRef = useRef<boolean>(false);
+  const interviewerSpeakingRef = useRef<boolean>(false);
+  const timerRef = useRef<number | null>(null);
+  const interimDebounceRef = useRef<number | null>(null);
+  const startedAtRef = useRef<number>(0);
+  const elapsedRef = useRef<number>(0);
+  const cueAbortRef = useRef<AbortController | null>(null);
+  const lastEscTimeRef = useRef<number>(0);
+  const chunksRef = useRef<KnowledgeChunk[]>([]);
+  const liveTranscriptRef = useRef<TranscriptEntry[]>([]);
+  const interimTextRef = useRef<string>('');
+  const preferencesRef = useRef<UserPreferences>(DEFAULT_PREFERENCES);
+  const sessionMetaRef = useRef(sessionMeta);
+  const isStreamingCueRef = useRef(false);
+  const lastAutoQuestionRef = useRef<string>('');
+  const lastAutoTimeRef = useRef<number>(0);
+
+  chunksRef.current = chunks;
+  liveTranscriptRef.current = liveTranscript;
+  interimTextRef.current = interimText;
+  preferencesRef.current = preferences;
+  sessionMetaRef.current = sessionMeta;
+  hasTabAudioRef.current = hasTabAudio;
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === message ? null : prev));
+    }, 3400);
+  }, []);
+
+  // Load initial local vault & enumerate audio input devices
+  useEffect(() => {
+    let active = true;
+    Promise.all([getAllSessions(), getAllChunks(), getPreferences(), listAudioInputDevices()])
+      .then(([loadedSessions, loadedChunks, loadedPrefs, devices]) => {
+        if (!active) return;
+        setSessions(loadedSessions);
+        setChunks(loadedChunks);
+        setPreferences(loadedPrefs);
+        setAudioDevices(devices);
+        setSessionMeta((prev) => ({
+          ...prev,
+          company: loadedPrefs.targetCompany || prev.company,
+          role: loadedPrefs.targetRole || prev.role,
+        }));
+      })
+      .catch(() => {
+        // IndexedDB fallback handled gracefully
+      })
+      .finally(() => {
+        if (active) setIsBooting(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const pip = useDocumentPiP(
+    preferences.cloakEnabled || camouflageActive
+      ? preferences.cloakTabTitle.trim() || 'Working Notes'
+      : 'Working Notes'
+  );
+
+  const handleToggleFloatingOverlay = useCallback(async () => {
+    if (pip.isOpen) {
+      pip.closePiP();
+      return;
+    }
+    const opened = await pip.openPiP({
+      width: 680,
+      height: 520,
+      title: preferencesRef.current.cloakTabTitle.trim() || 'Working Notes',
+    });
+    if (opened) {
+      showToast('Floating headless overlay opened above your desktop.');
+    }
+  }, [pip, showToast]);
+
+  // Apply dynamic Tab Title & Favicon Cloaking
+  useEffect(() => {
+    const shouldCloak = preferences.cloakEnabled || camouflageActive;
+    document.title = shouldCloak
+      ? preferences.cloakTabTitle.trim() || 'Working Notes'
+      : DEFAULT_TITLE;
+    setDocumentFavicon(shouldCloak ? CLOAKED_FAVICON_URI : BRAND_FAVICON_URI);
+  }, [preferences.cloakEnabled, preferences.cloakTabTitle, camouflageActive]);
+
+  // Cleanup active capture/ws on unmount
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) window.clearInterval(timerRef.current);
+      if (interimDebounceRef.current) window.clearTimeout(interimDebounceRef.current);
+      cueAbortRef.current?.abort();
+      micWsRef.current?.close();
+      tabWsRef.current?.close();
+      void captureRef.current?.stop();
+    };
+  }, []);
+
+  const updatePreferences = useCallback((patch: Partial<UserPreferences>) => {
+    setPreferences((prev) => {
+      const next: UserPreferences = { ...prev, ...patch, id: 'default' };
+      void savePreferences(next);
+      return next;
+    });
+  }, []);
+
+  // Generate real-time grounded answer cue with zero-lag streaming (<300ms fast-race embedding)
+  const askQuestion = useCallback(async (rawQuestion: string) => {
+    const question = rawQuestion.trim();
+    if (!question) return;
+
+    cueAbortRef.current?.abort();
+    const controller = new AbortController();
+    cueAbortRef.current = controller;
+    isStreamingCueRef.current = true;
+
+    const currentStyle: AnswerStyle = preferencesRef.current.answerStyle;
+    const cueId = createId('cue');
+    const localChunks = chunksRef.current;
+
+    // Immediate synchronous local lexical retrieval (<2ms)
+    const initialCitations = searchKnowledgeVault(question, localChunks, undefined, 5);
+
+    const pendingCue: LiveCueItem = {
+      id: cueId,
+      question,
+      answer: '',
+      style: currentStyle,
+      citations: initialCitations,
+      createdAt: Date.now(),
+      isStreaming: true,
+    };
+
+    setCues((prev) => [pendingCue, ...prev].slice(0, 12));
+
+    try {
+      let bestCitations = initialCitations;
+
+      // Fast-race semantic embedding (max 280ms wait so live answer streaming starts immediately!)
+      const hasEmbeddedChunks = localChunks.some((c) => c.embedding.length > 0);
+      if (hasEmbeddedChunks) {
+        const fastEmbedResult = await withTimeout(embedTexts([question]), 280);
+        const queryVec = fastEmbedResult?.[0];
+        if (!controller.signal.aborted && queryVec?.length) {
+          bestCitations = searchKnowledgeVault(question, localChunks, queryVec, 5);
+          setCues((prev) =>
+            prev.map((item) =>
+              item.id === cueId ? { ...item, citations: bestCitations } : item
+            )
+          );
+        }
+      }
+
+      if (controller.signal.aborted) return;
+
+      const recentTranscript = formatTranscriptForPrompt(
+        liveTranscriptRef.current.slice(-10)
+      );
+
+      await streamAnswerCue({
+        question,
+        recentTranscript,
+        contextChunks: bestCitations.map((c) => c.chunk),
+        answerStyle: currentStyle,
+        role: sessionMetaRef.current.role || preferencesRef.current.targetRole,
+        company: sessionMetaRef.current.company || preferencesRef.current.targetCompany,
+        signal: controller.signal,
+        onChunk: (delta) => {
+          setCues((prev) =>
+            prev.map((item) =>
+              item.id === cueId ? { ...item, answer: item.answer + delta } : item
+            )
+          );
+        },
+      });
+
+      setCues((prev) =>
+        prev.map((item) =>
+          item.id === cueId ? { ...item, isStreaming: false } : item
+        )
+      );
+    } catch (err) {
+      if (controller.signal.aborted) {
+        setCues((prev) =>
+          prev.map((item) =>
+            item.id === cueId ? { ...item, isStreaming: false } : item
+          )
+        );
+        return;
+      }
+
+      const msg = err instanceof Error ? err.message : 'Failed to generate live answer.';
+      setCues((prev) =>
+        prev.map((item) =>
+          item.id === cueId
+            ? { ...item, isStreaming: false, error: msg }
+            : item
+        )
+      );
+    } finally {
+      if (cueAbortRef.current === controller) {
+        isStreamingCueRef.current = false;
+      }
+    }
+  }, []);
+
+  const abortCue = useCallback(() => {
+    cueAbortRef.current?.abort();
+    isStreamingCueRef.current = false;
+    setCues((prev) => prev.map((c) => (c.isStreaming ? { ...c, isStreaming: false } : c)));
+  }, []);
+
+  const handleAnswerLatest = useCallback(() => {
+    const latest = getRecentInterviewerUtterance(
+      liveTranscriptRef.current,
+      interimTextRef.current
+    );
+    if (latest) {
+      void askQuestion(latest);
+    }
+  }, [askQuestion]);
+
+  // Global Hotkey Listener: Ctrl/Cmd + Shift + H or double-Escape (camouflage), Alt + A (Answer Latest)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        setCamouflageActive((prev) => !prev);
+        return;
+      }
+
+      if (e.altKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        handleAnswerLatest();
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        const now = Date.now();
+        if (now - lastEscTimeRef.current <= 380) {
+          lastEscTimeRef.current = 0;
+          setCamouflageActive((prev) => !prev);
+        } else {
+          lastEscTimeRef.current = now;
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleAnswerLatest]);
+
+  // Helper to auto-trigger a real-time cue safely with deduplication
+  const maybeAutoAnswer = useCallback(
+    (
+      candidateText: string,
+      forceManualQuestion = false,
+      dedicatedInterviewerChannel = false
+    ) => {
+      const normalized = candidateText.trim();
+      if (!normalized) return;
+
+      const shouldAnswer =
+        forceManualQuestion ||
+        (preferencesRef.current.autoDetectQuestions &&
+          detectInterviewQuestion(normalized, dedicatedInterviewerChannel));
+
+      if (!shouldAnswer) return;
+
+      const now = Date.now();
+      const normalizedKey = normalized.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const prevKey = lastAutoQuestionRef.current.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+      // Avoid double-firing on the same utterance between interim debounce, VAD silence, and final commit
+      if (
+        !forceManualQuestion &&
+        now - lastAutoTimeRef.current < 8000 &&
+        (normalizedKey === prevKey ||
+          (prevKey.length > 14 && normalizedKey.includes(prevKey)) ||
+          (normalizedKey.length > 14 && prevKey.includes(normalizedKey)))
+      ) {
+        return;
+      }
+
+      lastAutoQuestionRef.current = normalized;
+      lastAutoTimeRef.current = now;
+      void askQuestion(normalized);
+    },
+    [askQuestion]
+  );
+
+  // Append finalized transcript entry, merging short trailing fragments cleanly & auto-answering in real time
+  const appendTranscriptLine = useCallback(
+    (
+      speaker: SpeakerRole,
+      text: string,
+      isManualEntry = false,
+      dedicatedInterviewerChannel = false
+    ) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+
+      const prevEntries = liveTranscriptRef.current;
+      const lastEntry = prevEntries[prevEntries.length - 1];
+      const now = Date.now();
+      const wordCount = cleaned.split(/\s+/).length;
+
+      // Merge short trailing speech fragments (<= 5 words arriving within 3.5s) into the previous utterance
+      const shouldMergeWithLast =
+        !isManualEntry &&
+        Boolean(lastEntry) &&
+        lastEntry.speaker === speaker &&
+        wordCount <= 5 &&
+        now - lastEntry.createdAt <= 3500;
+
+      if (shouldMergeWithLast && lastEntry) {
+        const mergedText = `${lastEntry.text.trim()} ${cleaned}`;
+        const mergedIsQuestion =
+          speaker !== 'Candidate' &&
+          detectInterviewQuestion(mergedText, dedicatedInterviewerChannel);
+
+        setLiveTranscript((prev) =>
+          prev.map((item, idx) =>
+            idx === prev.length - 1
+              ? { ...item, text: mergedText, isQuestion: mergedIsQuestion, createdAt: now }
+              : item
+          )
+        );
+
+        if (speaker !== 'Candidate' && mergedIsQuestion) {
+          maybeAutoAnswer(mergedText, false, dedicatedInterviewerChannel);
+        }
+        return;
+      }
+
+      const combinedWithPrev =
+        !isManualEntry &&
+        speaker !== 'Candidate' &&
+        lastEntry &&
+        lastEntry.speaker !== 'Candidate' &&
+        now - lastEntry.createdAt <= 5000
+          ? `${lastEntry.text.trim()} ${cleaned}`
+          : cleaned;
+
+      const isQuestion =
+        speaker !== 'Candidate' &&
+        detectInterviewQuestion(cleaned, dedicatedInterviewerChannel);
+
+      const entry: TranscriptEntry = {
+        id: createId('tr'),
+        speaker,
+        text: cleaned,
+        timestampSec: elapsedRef.current,
+        createdAt: now,
+        isQuestion,
+      };
+      setLiveTranscript((prev) => [...prev, entry]);
+
+      if (speaker !== 'Candidate') {
+        const questionText = isQuestion ? cleaned : combinedWithPrev;
+        maybeAutoAnswer(questionText, isManualEntry, dedicatedInterviewerChannel);
+      }
+    },
+    [maybeAutoAnswer]
+  );
+
+  const handleToggleSpeaker = useCallback((entryId: string) => {
+    setLiveTranscript((prev) =>
+      prev.map((entry) => {
+        if (entry.id !== entryId) return entry;
+        const nextSpeaker: SpeakerRole =
+          entry.speaker === 'Interviewer' ? 'Candidate' : 'Interviewer';
+        return {
+          ...entry,
+          speaker: nextSpeaker,
+          isQuestion: nextSpeaker !== 'Candidate' && detectInterviewQuestion(entry.text),
+        };
+      })
+    );
+  }, []);
+
+  // Open a channel-scoped live transcription WebSocket ('interviewer' | 'candidate' | 'mixed')
+  const openTranscriptionSocket = useCallback(
+    (channel: 'interviewer' | 'candidate' | 'mixed'): WebSocket => {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(
+        `${protocol}//${window.location.host}/ws/transcribe?channel=${channel}`
+      );
+      const isDedicatedInterviewer = channel === 'interviewer';
+      const isCandidateOnly = channel === 'candidate';
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data) as {
+            type?: string;
+            text?: string;
+            message?: string;
+            channel?: string;
+          };
+
+          if (msg.type === 'interim' && typeof msg.text === 'string') {
+            if (isCandidateOnly) {
+              // Candidate mic speech never hijacks the interviewer interim prompt or triggers false answers
+              return;
+            }
+            const interim = msg.text.trim();
+            setInterimText(interim);
+
+            // Real-time pause debounce: 750ms after interviewer pauses on a question, stream answer immediately
+            if (interimDebounceRef.current) {
+              window.clearTimeout(interimDebounceRef.current);
+            }
+            if (interim.length >= 14) {
+              interimDebounceRef.current = window.setTimeout(() => {
+                maybeAutoAnswer(interim, false, isDedicatedInterviewer);
+              }, 750);
+            }
+          } else if (msg.type === 'final' && typeof msg.text === 'string') {
+            if (isCandidateOnly) {
+              appendTranscriptLine('Candidate', msg.text, false, false);
+              return;
+            }
+            if (interimDebounceRef.current) {
+              window.clearTimeout(interimDebounceRef.current);
+              interimDebounceRef.current = null;
+            }
+            setInterimText('');
+            appendTranscriptLine('Interviewer', msg.text, false, isDedicatedInterviewer);
+          } else if (msg.type === 'error' && msg.message) {
+            setLiveWarning(
+              `${msg.message} Local audio recording will still transcribe when you finish.`
+            );
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+
+      ws.onerror = () => {
+        if (!isCandidateOnly) {
+          setLiveWarning(
+            'Live transcription stream interrupted. Your local audio recording will still be transcribed when you end the session.'
+          );
+        }
+      };
+
+      return ws;
+    },
+    [appendTranscriptLine, maybeAutoAnswer]
+  );
+
+  // Attach or retry browser tab audio live mid-session & upgrade to isolated dual-channel WS
+  const handleAttachTabAudio = useCallback(async () => {
+    if (!captureRef.current) return;
+    const res = await captureRef.current.attachTabAudio();
+    setTabAudioStatus(res.status);
+    if (res.attached) {
+      hasTabAudioRef.current = true;
+      setHasTabAudio(true);
+      setLiveWarning(null);
+
+      // Upgrade sockets: tab -> dedicated interviewer channel, mic -> candidate channel
+      tabWsRef.current?.close();
+      tabWsRef.current = openTranscriptionSocket('interviewer');
+      micWsRef.current?.close();
+      micWsRef.current = openTranscriptionSocket('candidate');
+
+      showToast('Browser tab audio connected — interviewer speech is now isolated.');
+    } else if (res.message) {
+      setLiveWarning(res.message);
+    }
+  }, [openTranscriptionSocket, showToast]);
+
+  // Start Live Audio Capture (getDisplayMedia FIRST for fresh user gesture) + Dual-Channel Live WS
+  const handleStartRecording = useCallback(async () => {
+    setLiveError(null);
+    setLiveWarning(null);
+    setIsConnecting(true);
+
+    try {
+      // Request audio capture FIRST so getDisplayMedia runs synchronously inside the user click gesture!
+      const capture = await startDualAudioCapture({
+        mode: preferencesRef.current.defaultAudioMode,
+        deviceId: selectedDeviceId || undefined,
+        onMicPcmChunk: (base64Pcm) => {
+          if (micWsRef.current && micWsRef.current.readyState === WebSocket.OPEN) {
+            micWsRef.current.send(JSON.stringify({ type: 'audio', audio: base64Pcm }));
+          }
+        },
+        onTabPcmChunk: (base64Pcm) => {
+          if (tabWsRef.current && tabWsRef.current.readyState === WebSocket.OPEN) {
+            tabWsRef.current.send(JSON.stringify({ type: 'audio', audio: base64Pcm }));
+          }
+        },
+        onInterviewerSpeechChange: (speaking) => {
+          const wasSpeaking = interviewerSpeakingRef.current;
+          interviewerSpeakingRef.current = speaking;
+          setInterviewerSpeaking(speaking);
+
+          // VAD silence end-pointing: when interviewer stops talking (~900ms silence), immediately answer pending interim
+          if (wasSpeaking && !speaking) {
+            const pendingInterim = interimTextRef.current.trim();
+            if (pendingInterim.length >= 12) {
+              if (interimDebounceRef.current) {
+                window.clearTimeout(interimDebounceRef.current);
+                interimDebounceRef.current = null;
+              }
+              maybeAutoAnswer(pendingInterim, false, hasTabAudioRef.current);
+            }
+          }
+        },
+        onTabTrackEnded: () => {
+          hasTabAudioRef.current = false;
+          setHasTabAudio(false);
+          setTabAudioStatus('user_cancelled');
+          setInterviewerSpeaking(false);
+          interviewerSpeakingRef.current = false;
+
+          // Gracefully fall back from dual isolated channels back to mixed mic transcription
+          tabWsRef.current?.close();
+          tabWsRef.current = null;
+          micWsRef.current?.close();
+          micWsRef.current = openTranscriptionSocket('mixed');
+
+          setLiveWarning(
+            'Tab audio sharing ended. Continuing with microphone — click "Attach Tab Audio" to reconnect.'
+          );
+        },
+      });
+
+      captureRef.current = capture;
+      hasTabAudioRef.current = capture.hasTabAudio;
+      setAnalyser(capture.analyser);
+      setHasTabAudio(capture.hasTabAudio);
+      setTabAudioStatus(capture.tabAudioStatus);
+      if (capture.warningMessage) {
+        setLiveWarning(capture.warningMessage);
+      }
+
+      // Refresh audio input labels now that mic permission is granted
+      listAudioInputDevices().then((devs) => setAudioDevices(devs)).catch(() => {});
+
+      // Open isolated dual-channel WS when tab audio is connected, or single mixed WS for Mic Only
+      if (capture.hasTabAudio) {
+        tabWsRef.current = openTranscriptionSocket('interviewer');
+        micWsRef.current = openTranscriptionSocket('candidate');
+      } else {
+        tabWsRef.current = null;
+        micWsRef.current = openTranscriptionSocket('mixed');
+      }
+
+      startedAtRef.current = Date.now();
+      elapsedRef.current = 0;
+      setElapsedSec(0);
+      setIsRecording(true);
+      setIsConnecting(false);
+
+      timerRef.current = window.setInterval(() => {
+        const secs = Math.floor((Date.now() - startedAtRef.current) / 1000);
+        elapsedRef.current = secs;
+        setElapsedSec(secs);
+      }, 1000);
+    } catch (err) {
+      micWsRef.current?.close();
+      micWsRef.current = null;
+      tabWsRef.current?.close();
+      tabWsRef.current = null;
+      setIsConnecting(false);
+      setIsRecording(false);
+      setInterviewerSpeaking(false);
+      setLiveError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to access microphone. Please allow microphone permission in your browser.'
+      );
+    }
+  }, [maybeAutoAnswer, openTranscriptionSocket, selectedDeviceId]);
+
+  // Shared pipeline: analyze transcript, embed chunks, persist locally to IndexedDB
+  const finalizeAndIndexSession = useCallback(
+    async (params: {
+      transcriptEntries: TranscriptEntry[];
+      durationSec: number;
+      source: 'live' | 'upload';
+      title: string;
+      company: string;
+      role: string;
+      interviewStage: string;
+      audioBlob?: Blob;
+      audioMimeType?: string;
+      onProgress?: (step: string) => void;
+    }): Promise<InterviewSession> => {
+      const formattedText = formatTranscriptForPrompt(params.transcriptEntries);
+
+      params.onProgress?.('Extracting structured summary, STAR stories, and insights...');
+      const analyzed = await analyzeInterviewTranscript({
+        transcript: formattedText,
+        title: params.title,
+        company: params.company,
+        role: params.role,
+        interviewStage: params.interviewStage,
+      });
+
+      const sessionId = createId('sess');
+      const finalTitle =
+        params.title.trim() ||
+        analyzed.suggestedTitle?.trim() ||
+        `${params.company ? `${params.company} ` : ''}Interview Session`;
+
+      const starStories: StarStory[] = (analyzed.starStories ?? []).map((st) => ({
+        id: createId('star'),
+        title: st.title,
+        situation: st.situation,
+        task: st.task,
+        action: st.action,
+        result: st.result,
+        tags: st.tags ?? [],
+        promotedToVault: true,
+      }));
+
+      const newSession: InterviewSession = {
+        id: sessionId,
+        title: finalTitle,
+        company: params.company,
+        role: params.role,
+        interviewStage: params.interviewStage,
+        createdAt: Date.now(),
+        durationSec: params.durationSec,
+        source: params.source,
+        status: 'ready',
+        transcript: params.transcriptEntries,
+        summary: analyzed.summary ?? '',
+        keyInsights: analyzed.keyInsights ?? [],
+        starStories,
+        qaPairs: (analyzed.qaPairs ?? []).map((qa) => ({
+          id: createId('qa'),
+          question: qa.question,
+          candidateAnswer: qa.candidateAnswer,
+          followUpTip: qa.followUpTip,
+        })),
+        followUpActions: analyzed.followUpActions ?? [],
+        tags: analyzed.tags ?? [],
+        audioBlob: params.audioBlob,
+        audioMimeType: params.audioMimeType,
+      };
+
+      params.onProgress?.('Computing semantic embeddings for your local vault...');
+      const pendingChunks = buildPendingChunksFromSession(newSession);
+      let vectors: number[][] = [];
+      if (pendingChunks.length > 0) {
+        try {
+          vectors = await embedTexts(
+            pendingChunks.map((c) => `${c.title}\n${c.tags.join(' ')}\n${c.content}`)
+          );
+        } catch {
+          vectors = pendingChunks.map(() => []);
+        }
+      }
+
+      const fullChunks: KnowledgeChunk[] = pendingChunks.map((chunk, idx) => ({
+        ...chunk,
+        embedding: vectors[idx] ?? [],
+      }));
+
+      await saveSession(newSession);
+      await saveChunks(fullChunks);
+
+      setSessions((prev) => [newSession, ...prev]);
+      setChunks((prev) => [...fullChunks, ...prev]);
+
+      return newSession;
+    },
+    []
+  );
+
+  // Stop live session -> fallback transcribe audio if needed -> summarize -> save locally
+  const handleStopAndSummarize = useCallback(async () => {
+    if (timerRef.current) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (interimDebounceRef.current) {
+      window.clearTimeout(interimDebounceRef.current);
+      interimDebounceRef.current = null;
+    }
+
+    setIsRecording(false);
+    setIsFinalizing(true);
+    setInterviewerSpeaking(false);
+    interviewerSpeakingRef.current = false;
+    setInterimText('');
+    setLiveError(null);
+
+    try {
+      if (micWsRef.current) {
+        micWsRef.current.close();
+        micWsRef.current = null;
+      }
+      if (tabWsRef.current) {
+        tabWsRef.current.close();
+        tabWsRef.current = null;
+      }
+
+      const captureResult = captureRef.current
+        ? await captureRef.current.stop()
+        : { audioBlob: null, mimeType: 'audio/webm' };
+      captureRef.current = null;
+      hasTabAudioRef.current = false;
+      setAnalyser(null);
+      setHasTabAudio(false);
+      setTabAudioStatus('mic_only');
+
+      let finalEntries = [...liveTranscriptRef.current];
+
+      if (finalEntries.length === 0 && captureResult.audioBlob && captureResult.audioBlob.size > 1000) {
+        const rawTranscript = await transcribeAudioFile(
+          captureResult.audioBlob,
+          'live-interview.webm'
+        );
+        finalEntries = parseRawTranscript(rawTranscript);
+      }
+
+      if (finalEntries.length === 0) {
+        setLiveWarning('No speech was captured during the session, so no summary was created.');
+        setIsFinalizing(false);
+        return;
+      }
+
+      const saved = await finalizeAndIndexSession({
+        transcriptEntries: finalEntries,
+        durationSec: elapsedRef.current,
+        source: 'live',
+        title: sessionMetaRef.current.title,
+        company: sessionMetaRef.current.company,
+        role: sessionMetaRef.current.role,
+        interviewStage: sessionMetaRef.current.interviewStage,
+        audioBlob: captureResult.audioBlob ?? undefined,
+        audioMimeType: captureResult.mimeType,
+      });
+
+      setLiveTranscript([]);
+      setElapsedSec(0);
+      elapsedRef.current = 0;
+      setSelectedSessionId(saved.id);
+      if (!isElectronDesktop) {
+        setHeadlessMode(false);
+        setActiveTab('sessions');
+      }
+      showToast('Session summarized and indexed into your local vault.');
+    } catch (err) {
+      setLiveError(
+        err instanceof Error ? err.message : 'Failed to summarize interview session.'
+      );
+    } finally {
+      setIsFinalizing(false);
+    }
+  }, [finalizeAndIndexSession, showToast]);
+
+  // Upload recorded audio file in Sessions view
+  const handleUploadAudio = useCallback(
+    async (payload: {
+      file: File;
+      title: string;
+      company: string;
+      role: string;
+      interviewStage: string;
+    }) => {
+      setUploadStatus({ active: true, step: 'Transcribing uploaded audio...', error: null });
+      try {
+        const rawTranscript = await transcribeAudioFile(payload.file, payload.file.name);
+        const entries = parseRawTranscript(rawTranscript);
+        const saved = await finalizeAndIndexSession({
+          transcriptEntries: entries,
+          durationSec: Math.max(60, entries.length * 12),
+          source: 'upload',
+          title: payload.title,
+          company: payload.company,
+          role: payload.role,
+          interviewStage: payload.interviewStage,
+          audioBlob: payload.file,
+          audioMimeType: payload.file.type || 'audio/mpeg',
+          onProgress: (step) => setUploadStatus((prev) => ({ ...prev, step })),
+        });
+
+        setUploadStatus({ active: false, step: '', error: null });
+        setSelectedSessionId(saved.id);
+        showToast('Audio transcribed, summarized, and indexed locally.');
+      } catch (err) {
+        setUploadStatus({
+          active: false,
+          step: '',
+          error: err instanceof Error ? err.message : 'Failed to process audio file.',
+        });
+        throw err;
+      }
+    },
+    [finalizeAndIndexSession, showToast]
+  );
+
+  // Import pasted transcript directly
+  const handleImportTranscript = useCallback(
+    async (payload: {
+      transcriptText: string;
+      title: string;
+      company: string;
+      role: string;
+      interviewStage: string;
+    }) => {
+      setUploadStatus({
+        active: true,
+        step: 'Extracting insights from transcript...',
+        error: null,
+      });
+      try {
+        const entries = parseRawTranscript(payload.transcriptText);
+        const saved = await finalizeAndIndexSession({
+          transcriptEntries: entries,
+          durationSec: Math.max(60, entries.length * 10),
+          source: 'upload',
+          title: payload.title,
+          company: payload.company,
+          role: payload.role,
+          interviewStage: payload.interviewStage,
+          onProgress: (step) => setUploadStatus((prev) => ({ ...prev, step })),
+        });
+
+        setUploadStatus({ active: false, step: '', error: null });
+        setSelectedSessionId(saved.id);
+        showToast('Transcript analyzed and indexed locally.');
+      } catch (err) {
+        setUploadStatus({
+          active: false,
+          step: '',
+          error: err instanceof Error ? err.message : 'Failed to analyze transcript.',
+        });
+        throw err;
+      }
+    },
+    [finalizeAndIndexSession, showToast]
+  );
+
+  // Multi-format Import Files directly into Knowledge Vault (PDF, TXT, MD, CSV, JSON, Images, Audio)
+  const handleImportVaultFiles = useCallback(
+    async (files: File[], onProgress: (statusText: string) => void) => {
+      const newlyIndexed: KnowledgeChunk[] = [];
+      let filesProcessed = 0;
+
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        onProgress(`Extracting ${file.name} (${i + 1}/${files.length})...`);
+        const extracted = await extractDocumentToChunks(file);
+
+        onProgress(`Embedding ${extracted.length} chunks from ${file.name}...`);
+        let vectors: number[][] = [];
+        try {
+          vectors = await embedTexts(
+            extracted.map((c) => `${c.title}\n${c.tags.join(' ')}\n${c.content}`)
+          );
+        } catch {
+          vectors = extracted.map(() => []);
+        }
+
+        const now = Date.now();
+        const fileChunks: KnowledgeChunk[] = extracted.map((item, idx) => ({
+          id: createId('kb'),
+          sourceType: item.sourceType,
+          title: item.title,
+          content: item.content,
+          tags: item.tags,
+          embedding: vectors[idx] ?? [],
+          createdAt: now,
+          updatedAt: now,
+        }));
+
+        await saveChunks(fileChunks);
+        newlyIndexed.push(...fileChunks);
+        filesProcessed++;
+      }
+
+      if (newlyIndexed.length > 0) {
+        setChunks((prev) => [...newlyIndexed, ...prev]);
+        showToast(
+          `Imported ${newlyIndexed.length} indexed ${
+            newlyIndexed.length === 1 ? 'chunk' : 'chunks'
+          } from ${filesProcessed} ${filesProcessed === 1 ? 'file' : 'files'}.`
+        );
+      }
+
+      return { filesProcessed, chunksAdded: newlyIndexed.length };
+    },
+    [showToast]
+  );
+
+  const handleDeleteSession = useCallback(
+    async (sessionId: string) => {
+      await deleteSessionAndChunks(sessionId);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setChunks((prev) => prev.filter((c) => c.sessionId !== sessionId));
+      showToast('Session and associated local chunks deleted.');
+    },
+    [showToast]
+  );
+
+  const handlePromoteStarStory = useCallback(
+    async (session: InterviewSession, story: StarStory) => {
+      const content = [
+        `Situation: ${story.situation}`,
+        `Task: ${story.task}`,
+        `Action: ${story.action}`,
+        `Result: ${story.result}`,
+      ].join('\n');
+
+      let embedding: number[] = [];
+      try {
+        const [vec] = await embedTexts([`${story.title}\n${story.tags.join(' ')}\n${content}`]);
+        embedding = vec ?? [];
+      } catch {
+        embedding = [];
+      }
+
+      const now = Date.now();
+      const newChunk: KnowledgeChunk = {
+        id: createId('kb'),
+        sourceType: 'star_story',
+        sessionId: session.id,
+        sessionTitle: session.title,
+        title: story.title,
+        content,
+        tags: story.tags,
+        embedding,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const updatedSession: InterviewSession = {
+        ...session,
+        starStories: session.starStories.map((st) =>
+          st.id === story.id ? { ...st, promotedToVault: true } : st
+        ),
+      };
+
+      await saveChunk(newChunk);
+      await saveSession(updatedSession);
+      setChunks((prev) => [newChunk, ...prev]);
+      setSessions((prev) =>
+        prev.map((s) => (s.id === session.id ? updatedSession : s))
+      );
+      showToast('STAR story indexed into Knowledge Vault.');
+    },
+    [showToast]
+  );
+
+  const handleSaveVaultNote = useCallback(
+    async (payload: {
+      id?: string;
+      title: string;
+      sourceType: KnowledgeSourceType;
+      content: string;
+      tags: string[];
+    }) => {
+      let embedding: number[] = [];
+      try {
+        const [vec] = await embedTexts([
+          `${payload.title}\n${payload.tags.join(' ')}\n${payload.content}`,
+        ]);
+        embedding = vec ?? [];
+      } catch {
+        embedding = [];
+      }
+
+      const now = Date.now();
+      const existing = payload.id ? chunksRef.current.find((c) => c.id === payload.id) : undefined;
+      const record: KnowledgeChunk = {
+        id: existing?.id ?? createId('kb'),
+        sourceType: payload.sourceType,
+        sessionId: existing?.sessionId,
+        sessionTitle: existing?.sessionTitle,
+        title: payload.title,
+        content: payload.content,
+        tags: payload.tags,
+        embedding,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+
+      await saveChunk(record);
+      setChunks((prev) =>
+        existing
+          ? prev.map((c) => (c.id === record.id ? record : c))
+          : [record, ...prev]
+      );
+      showToast(existing ? 'Vault entry updated and re-indexed.' : 'Reference note embedded locally.');
+    },
+    [showToast]
+  );
+
+  const handleDeleteChunk = useCallback(
+    async (chunkId: string) => {
+      await deleteChunk(chunkId);
+      setChunks((prev) => prev.filter((c) => c.id !== chunkId));
+      showToast('Entry removed from local vault.');
+    },
+    [showToast]
+  );
+
+  const handleExportVault = useCallback(async () => {
+    const bundle = await exportVaultData();
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `quietcue-vault-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    showToast('Local vault backup exported.');
+  }, [showToast]);
+
+  const handleImportVault = useCallback(
+    async (file: File) => {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as VaultExportBundle;
+      const stats = await importVaultData(parsed);
+      const [loadedSessions, loadedChunks, loadedPrefs] = await Promise.all([
+        getAllSessions(),
+        getAllChunks(),
+        getPreferences(),
+      ]);
+      setSessions(loadedSessions);
+      setChunks(loadedChunks);
+      setPreferences(loadedPrefs);
+      showToast(
+        `Imported ${stats.sessionsImported} sessions and ${stats.chunksImported} vault entries.`
+      );
+    },
+    [showToast]
+  );
+
+  const handleWipeVault = useCallback(async () => {
+    await wipeAllVaultData();
+    setSessions([]);
+    setChunks([]);
+    setPreferences(DEFAULT_PREFERENCES);
+    setSelectedSessionId(null);
+    setCues([]);
+    setLiveTranscript([]);
+    showToast('All local vault data permanently erased.');
+  }, [showToast]);
+
+  const breadcrumbLabel = (() => {
+    if (activeTab === 'studio') return 'Live Studio';
+    if (activeTab === 'sessions') {
+      const activeSess = sessions.find((s) => s.id === selectedSessionId);
+      return activeSess ? `Sessions / ${activeSess.title}` : 'Sessions';
+    }
+    if (activeTab === 'vault') return 'Knowledge Vault';
+    return 'Privacy & Discreet';
+  })();
+
+  const navItems: {
+    id: ActiveNavTab;
+    label: string;
+    icon: typeof Radio;
+    meta?: string;
+  }[] = [
+    {
+      id: 'studio',
+      label: 'Live Studio',
+      icon: Radio,
+      meta: isRecording ? formatDuration(elapsedSec) : undefined,
+    },
+    {
+      id: 'sessions',
+      label: 'Sessions',
+      icon: FolderClock,
+      meta: sessions.length > 0 ? String(sessions.length) : undefined,
+    },
+    {
+      id: 'vault',
+      label: 'Knowledge Vault',
+      icon: BookOpen,
+      meta: chunks.length > 0 ? String(chunks.length) : undefined,
+    },
+    {
+      id: 'privacy',
+      label: 'Privacy & Discreet',
+      icon: Shield,
+    },
+  ];
+
+  const activeCue = cues[0] ?? null;
+  const hasLatestSpeech = liveTranscript.length > 0 || interimText.trim().length > 4;
+
+  const headlessProps = {
+    isElectronDesktop,
+    isRecording,
+    isConnecting,
+    isFinalizing,
+    elapsedSec,
+    hasTabAudio,
+    interviewerSpeaking,
+    interimText,
+    hasLatestSpeech,
+    activeCue,
+    answerStyle: preferences.answerStyle,
+    onAnswerStyleChange: (style: AnswerStyle) => updatePreferences({ answerStyle: style }),
+    autoScrollSpeed: preferences.autoScrollSpeed,
+    onAutoScrollSpeedChange: (speed: AutoScrollSpeed) =>
+      updatePreferences({ autoScrollSpeed: speed }),
+    teleprompterLarge: preferences.teleprompterLarge,
+    onToggleTeleprompterLarge: () =>
+      updatePreferences({ teleprompterLarge: !preferences.teleprompterLarge }),
+    onStartRecording: handleStartRecording,
+    onStopAndSummarize: handleStopAndSummarize,
+    onAttachTabAudio: handleAttachTabAudio,
+    onAnswerLatest: handleAnswerLatest,
+    onAskQuestion: askQuestion,
+    onAbortCue: abortCue,
+  };
+
+  if (headlessMode) {
+    return (
+      <div className="h-screen w-screen overflow-hidden bg-[#0B0F17]">
+        <HeadlessOverlayContent
+          {...headlessProps}
+          variant="in_app"
+          onTriggerCamouflage={() => setCamouflageActive(true)}
+          onExit={() => setHeadlessMode(false)}
+        />
+        {camouflageActive && (
+          <CamouflageOverlay
+            title={preferences.camouflageTitle}
+            body={preferences.camouflageBody}
+            onTitleChange={(camouflageTitle) => updatePreferences({ camouflageTitle })}
+            onBodyChange={(camouflageBody) => updatePreferences({ camouflageBody })}
+            onExit={() => setCamouflageActive(false)}
+          />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-screen w-screen overflow-hidden bg-[#0B0F17] text-[#F1F5F9] flex">
+      {/* Left Sidebar Navigation (240px) */}
+      <aside className="hidden md:flex w-60 shrink-0 flex-col border-r border-white/[0.08] bg-[#0E131D]">
+          {/* Brand Header */}
+          <div className="h-14 px-5 flex items-center border-b border-white/[0.08]">
+            <button
+              type="button"
+              onClick={() => setActiveTab('studio')}
+              className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
+            >
+              <svg
+                width="22"
+                height="22"
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden="true"
+                className="shrink-0"
+              >
+                <rect width="24" height="24" rx="6" fill="#172033" />
+                <rect x="5" y="9" width="2.5" height="6" rx="1.25" fill="#3B82F6" />
+                <rect x="10.75" y="5.5" width="2.5" height="13" rx="1.25" fill="#F1F5F9" />
+                <rect x="16.5" y="8" width="2.5" height="8" rx="1.25" fill="#60A5FA" />
+              </svg>
+              <span className="font-display text-[15px] font-bold tracking-tight text-[#F8FAFC]">
+                QuietCue
+              </span>
+            </button>
+          </div>
+
+          {/* Primary Navigation */}
+          <nav className="flex-1 px-3 py-4 space-y-1" aria-label="Workspace navigation">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    if (item.id !== 'sessions') setSelectedSessionId(null);
+                  }}
+                  className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
+                    isActive
+                      ? 'bg-[#172033] text-[#F8FAFC]'
+                      : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-white/[0.03]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 truncate">
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${
+                        isActive ? 'text-[#60A5FA]' : 'text-[#64748B]'
+                      }`}
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.meta && (
+                    <span
+                      className={`font-mono text-xs tabular-nums ${
+                        item.id === 'studio' && isRecording
+                          ? 'text-[#EF4444]'
+                          : 'text-[#64748B]'
+                      }`}
+                    >
+                      {item.meta}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Discreet Sidebar Footer */}
+          <div className="border-t border-white/[0.08] px-4 py-3.5 space-y-2 text-xs text-[#94A3B8]">
+            <div className="flex items-center justify-between">
+              <span>Answer latest</span>
+              <span className="font-mono text-[#CBD5E1]">Alt + A</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>Quick hide</span>
+              <span className="font-mono text-[#CBD5E1]">⌘⇧H / Esc×2</span>
+            </div>
+          </div>
+      </aside>
+
+      {/* Main Content Shell */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        {/* Top Bar Contract: Breadcrumb on left, at most 2 single-line controls on right */}
+        <header className="h-12 shrink-0 border-b border-white/[0.08] bg-[#0B0F17] px-5 flex items-center justify-between gap-6">
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="flex md:hidden items-center gap-1">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    aria-label={item.label}
+                    className={`p-2 rounded-md ${
+                      activeTab === item.id
+                        ? 'bg-[#172033] text-[#60A5FA]'
+                        : 'text-[#94A3B8]'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4" />
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2 text-xs text-[#94A3B8] truncate">
+              <span className="font-medium text-[#E2E8F0] truncate">
+                {breadcrumbLabel}
+              </span>
+              {isRecording && activeTab !== 'studio' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('studio')}
+                    className="inline-flex items-center gap-1.5 font-mono tabular-nums text-[#EF4444] hover:underline whitespace-nowrap shrink-0"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-[#DC2626]" />
+                    Recording {formatDuration(elapsedSec)}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCamouflageActive(true)}
+              title="Instant camouflage (Ctrl/Cmd + Shift + H or Esc twice)"
+              className="flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#111827] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:text-white hover:border-white/[0.2] transition-colors whitespace-nowrap shrink-0"
+            >
+              <EyeOff className="h-3.5 w-3.5" />
+              Camouflage
+            </button>
+
+            {activeTab !== 'studio' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('studio')}
+                className="flex items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#2563EB] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                {isRecording ? 'Return to Live' : 'New Live Session'}
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Active View Viewport */}
+        <main className="flex-1 min-h-0 overflow-hidden">
+          {isBooting ? (
+            <div className="p-6 space-y-4 max-w-4xl">
+              <div className="h-8 w-64 rounded bg-white/[0.06] animate-pulse" />
+              <div className="h-36 w-full rounded-xl bg-white/[0.04] animate-pulse" />
+              <div className="h-36 w-full rounded-xl bg-white/[0.04] animate-pulse" />
+            </div>
+          ) : activeTab === 'studio' ? (
+            <LiveStudio
+              isRecording={isRecording}
+              isConnecting={isConnecting}
+              isFinalizing={isFinalizing}
+              elapsedSec={elapsedSec}
+              analyser={analyser}
+              hasTabAudio={hasTabAudio}
+              tabAudioStatus={tabAudioStatus}
+              interviewerSpeaking={interviewerSpeaking}
+              audioDevices={audioDevices}
+              selectedDeviceId={selectedDeviceId}
+              onSelectDeviceId={setSelectedDeviceId}
+              captureMode={preferences.defaultAudioMode}
+              onCaptureModeChange={(mode: AudioCaptureMode) =>
+                updatePreferences({ defaultAudioMode: mode })
+              }
+              onAttachTabAudio={handleAttachTabAudio}
+              sessionMeta={sessionMeta}
+              onSessionMetaChange={(patch) => {
+                setSessionMeta((prev) => ({ ...prev, ...patch }));
+                if (patch.company !== undefined || patch.role !== undefined) {
+                  updatePreferences({
+                    ...(patch.company !== undefined ? { targetCompany: patch.company } : {}),
+                    ...(patch.role !== undefined ? { targetRole: patch.role } : {}),
+                  });
+                }
+              }}
+              transcript={liveTranscript}
+              interimText={interimText}
+              warningMessage={liveWarning}
+              errorMessage={liveError}
+              autoDetectQuestions={preferences.autoDetectQuestions}
+              onToggleAutoDetect={() =>
+                updatePreferences({ autoDetectQuestions: !preferences.autoDetectQuestions })
+              }
+              onStartRecording={handleStartRecording}
+              onStopAndSummarize={handleStopAndSummarize}
+              onToggleSpeaker={handleToggleSpeaker}
+              onAddManualTranscript={(speaker, text) =>
+                appendTranscriptLine(speaker, text, true, speaker === 'Interviewer')
+              }
+              onAnswerLatest={handleAnswerLatest}
+              cues={cues}
+              answerStyle={preferences.answerStyle}
+              onAnswerStyleChange={(style) => updatePreferences({ answerStyle: style })}
+              autoScrollSpeed={preferences.autoScrollSpeed}
+              onAutoScrollSpeedChange={(speed: AutoScrollSpeed) =>
+                updatePreferences({ autoScrollSpeed: speed })
+              }
+              teleprompterLarge={preferences.teleprompterLarge}
+              onToggleTeleprompterLarge={() =>
+                updatePreferences({ teleprompterLarge: !preferences.teleprompterLarge })
+              }
+              onAskQuestion={askQuestion}
+              onAbortCue={abortCue}
+              vaultChunkCount={chunks.length}
+              isPipOpen={pip.isOpen}
+              pipError={pip.pipError}
+              onToggleFloatingOverlay={handleToggleFloatingOverlay}
+              onClearPipError={pip.clearError}
+              onEnterHeadlessMode={() => setHeadlessMode(true)}
+              onOpenVault={() => setActiveTab('vault')}
+              onOpenPrivacyDesktop={() => setActiveTab('privacy')}
+            />
+          ) : activeTab === 'sessions' ? (
+            <SessionsView
+              sessions={sessions}
+              selectedSessionId={selectedSessionId}
+              onSelectSession={setSelectedSessionId}
+              onUploadAudio={handleUploadAudio}
+              onImportTranscript={handleImportTranscript}
+              onDeleteSession={handleDeleteSession}
+              onPromoteStarStory={handlePromoteStarStory}
+              onStartNewLive={() => setActiveTab('studio')}
+              uploadStatus={uploadStatus}
+              onClearUploadError={() =>
+                setUploadStatus((prev) => ({ ...prev, error: null }))
+              }
+            />
+          ) : activeTab === 'vault' ? (
+            <KnowledgeVaultView
+              chunks={chunks}
+              onSaveNote={handleSaveVaultNote}
+              onImportFiles={handleImportVaultFiles}
+              onDeleteChunk={handleDeleteChunk}
+              onOpenSession={(sessionId) => {
+                setSelectedSessionId(sessionId);
+                setActiveTab('sessions');
+              }}
+            />
+          ) : (
+            <PrivacySettingsView
+              preferences={preferences}
+              sessionCount={sessions.length}
+              chunkCount={chunks.length}
+              onUpdatePreferences={updatePreferences}
+              onTriggerCamouflage={() => setCamouflageActive(true)}
+              onLaunchFloatingOverlay={handleToggleFloatingOverlay}
+              onExportVault={handleExportVault}
+              onImportVault={handleImportVault}
+              onWipeVault={handleWipeVault}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Document Picture-in-Picture Always-On-Top Floating Headless Window Portal */}
+      {pip.isOpen &&
+        pip.pipContainer &&
+        createPortal(
+          <HeadlessOverlayContent
+            {...headlessProps}
+            variant="pip"
+            onExit={pip.closePiP}
+          />,
+          pip.pipContainer
+        )}
+
+      {/* Instantaneous Camouflage Overlay (audio/WS keeps running underneath) */}
+      {camouflageActive && (
+        <CamouflageOverlay
+          title={preferences.camouflageTitle}
+          body={preferences.camouflageBody}
+          onTitleChange={(camouflageTitle) => updatePreferences({ camouflageTitle })}
+          onBodyChange={(camouflageBody) => updatePreferences({ camouflageBody })}
+          onExit={() => setCamouflageActive(false)}
+        />
+      )}
+
+      {/* Subtle Completion Toast */}
+      {toast && !camouflageActive && (
+        <div
+          role="status"
+          className="fixed bottom-5 right-5 z-40 flex items-center gap-2.5 rounded-lg border border-white/[0.12] bg-[#172033] px-4 py-2.5 text-xs text-[#F1F5F9] shadow-lg"
+        >
+          <Check className="h-3.5 w-3.5 text-[#16A34A] shrink-0" />
+          <span>{toast}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Dismiss notification"
+            className="text-[#94A3B8] hover:text-white ml-1"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
