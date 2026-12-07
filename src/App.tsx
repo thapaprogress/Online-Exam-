@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   BookOpen,
   Check,
+  Cloud,
   EyeOff,
   FolderClock,
+  LogIn,
+  LogOut,
   Mic,
   Radio,
   Shield,
@@ -44,9 +48,16 @@ import {
   analyzeInterviewTranscript,
   embedTexts,
   extractDocumentToChunks,
+  inspectScreenChange,
   streamAnswerCue,
   transcribeAudioFile,
 } from './services/api';
+import {
+  getDesktopBridge,
+  requestDedicatedScreenStream,
+  ScreenFrameGrabber,
+  type CapturedScreenFrame,
+} from './services/screenVision';
 import {
   buildPendingChunksFromSession,
   createId,
@@ -71,6 +82,19 @@ import { PrivacySettingsView } from './components/PrivacySettingsView';
 import { CamouflageOverlay } from './components/CamouflageOverlay';
 import { HeadlessOverlayContent } from './components/HeadlessOverlayContent';
 import { useDocumentPiP } from './hooks/useDocumentPiP';
+import { auth, signInWithGoogle, signOutUser } from './services/firebase';
+import {
+  deleteCloudMemoryChunk,
+  deleteCloudSessionAndChunks,
+  ensureCloudUserProfile,
+  loadCloudMemoryChunks,
+  loadCloudSessions,
+  saveCloudMemoryChunk,
+  saveCloudMemoryChunksBatch,
+  saveCloudPreferences,
+  saveCloudSession,
+  wipeCloudUserMemory,
+} from './services/cloudMemory';
 
 const DEFAULT_TITLE = 'QuietCue — Private Interview Co-Pilot';
 const CLOAKED_FAVICON_URI =
@@ -108,15 +132,17 @@ export default function App() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [isBooting, setIsBooting] = useState(true);
 
-  // Local IndexedDB State
+  // Local IndexedDB + Persistent Cloud Memory State
   const [sessions, setSessions] = useState<InterviewSession[]>([]);
   const [chunks, setChunks] = useState<KnowledgeChunk[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(DEFAULT_PREFERENCES);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [cloudSyncState, setCloudSyncState] = useState<'local' | 'syncing' | 'synced' | 'error'>('local');
 
   // Discreet, Headless & Floating Overlay State
   const initialQuery =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const isElectronDesktop = initialQuery?.get('desktop') === '1';
+  const isElectronDesktop = Boolean(getDesktopBridge()) || initialQuery?.get('desktop') === '1';
   const [camouflageActive, setCamouflageActive] = useState(false);
   const [headlessMode, setHeadlessMode] = useState(
     () => initialQuery?.get('mode') === 'headless'
@@ -147,6 +173,15 @@ export default function App() {
   const [liveError, setLiveError] = useState<string | null>(null);
   const [cues, setCues] = useState<LiveCueItem[]>([]);
 
+  // Whole-Screen Vision State (reuses active display stream, dedicated browser screen, or Electron silent capture)
+  const [screenWatchActive, setScreenWatchActive] = useState(() => Boolean(getDesktopBridge()));
+  const [screenSourceLabel, setScreenSourceLabel] = useState(() =>
+    getDesktopBridge() ? 'Stealth Full Screen' : ''
+  );
+  const [autoWatchScreen, setAutoWatchScreen] = useState(false);
+  const [isInspectingScreen, setIsInspectingScreen] = useState(false);
+  const [screenError, setScreenError] = useState<string | null>(null);
+
   // Import / Upload progress state
   const [uploadStatus, setUploadStatus] = useState<{
     active: boolean;
@@ -174,9 +209,21 @@ export default function App() {
   const interimTextRef = useRef<string>('');
   const preferencesRef = useRef<UserPreferences>(DEFAULT_PREFERENCES);
   const sessionMetaRef = useRef(sessionMeta);
+  const authUserRef = useRef<User | null>(null);
+  const cloudPrefDebounceRef = useRef<number | null>(null);
   const isStreamingCueRef = useRef(false);
   const lastAutoQuestionRef = useRef<string>('');
   const lastAutoTimeRef = useRef<number>(0);
+
+  // Screen Vision refs (kept outside React render loop for 0-jank frame grabbing & pixel-diff)
+  const screenGrabberRef = useRef<ScreenFrameGrabber | null>(null);
+  const dedicatedScreenStreamRef = useRef<MediaStream | null>(null);
+  const sharedDisplayStreamRef = useRef<MediaStream | null>(null);
+  const screenWatchActiveRef = useRef<boolean>(screenWatchActive);
+  const autoWatchScreenRef = useRef<boolean>(autoWatchScreen);
+  const isInspectingScreenRef = useRef<boolean>(false);
+  const lastScreenCheckAtRef = useRef<number>(0);
+  const lastAutoScreenTopicRef = useRef<string>('');
 
   chunksRef.current = chunks;
   liveTranscriptRef.current = liveTranscript;
@@ -184,6 +231,9 @@ export default function App() {
   preferencesRef.current = preferences;
   sessionMetaRef.current = sessionMeta;
   hasTabAudioRef.current = hasTabAudio;
+  authUserRef.current = authUser;
+  screenWatchActiveRef.current = screenWatchActive;
+  autoWatchScreenRef.current = autoWatchScreen;
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -225,7 +275,40 @@ export default function App() {
       : 'Working Notes'
   );
 
+  const enterStealthOverlay = useCallback(async () => {
+    const desktop = getDesktopBridge();
+    if (desktop?.setWindowMode) {
+      await desktop.setWindowMode('stealth');
+      setHeadlessMode(true);
+      return;
+    }
+    setHeadlessMode(true);
+  }, []);
+
+  const exitStealthOverlay = useCallback(async () => {
+    const desktop = getDesktopBridge();
+    if (desktop?.setWindowMode) {
+      await desktop.setWindowMode('studio');
+    }
+    setHeadlessMode(false);
+  }, []);
+
+  // Keep React UI synchronized with Electron global hotkey (Ctrl+Shift+O) & Windows System Tray
+  useEffect(() => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.onWindowModeChanged) return;
+    return desktop.onWindowModeChanged((mode) => {
+      setHeadlessMode(mode === 'stealth');
+    });
+  }, []);
+
   const handleToggleFloatingOverlay = useCallback(async () => {
+    const desktop = getDesktopBridge();
+    if (desktop?.setWindowMode) {
+      await enterStealthOverlay();
+      return;
+    }
+
     if (pip.isOpen) {
       pip.closePiP();
       return;
@@ -238,7 +321,7 @@ export default function App() {
     if (opened) {
       showToast('Floating headless overlay opened above your desktop.');
     }
-  }, [pip, showToast]);
+  }, [enterStealthOverlay, pip, showToast]);
 
   // Apply dynamic Tab Title & Favicon Cloaking
   useEffect(() => {
@@ -249,11 +332,119 @@ export default function App() {
     setDocumentFavicon(shouldCloak ? CLOAKED_FAVICON_URI : BRAND_FAVICON_URI);
   }, [preferences.cloakEnabled, preferences.cloakTabTitle, camouflageActive]);
 
+  // Sync persistent Cloud Memory (Firestore) whenever user signs in with Google
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setAuthUser(user);
+      authUserRef.current = user;
+
+      if (!user) {
+        setCloudSyncState('local');
+        return;
+      }
+
+      setCloudSyncState('syncing');
+      try {
+        const [localSessions, localChunks, localPrefs] = await Promise.all([
+          getAllSessions(),
+          getAllChunks(),
+          getPreferences(),
+        ]);
+
+        const cloudPrefs = await ensureCloudUserProfile(user.uid, localPrefs);
+        setPreferences(cloudPrefs);
+        void savePreferences(cloudPrefs);
+
+        const localChunksById = new Map(localChunks.map((c) => [c.id, c]));
+        const localSessionsById = new Map(localSessions.map((s) => [s.id, s]));
+
+        const [cloudChunks, cloudSessions] = await Promise.all([
+          loadCloudMemoryChunks(user.uid, localChunksById),
+          loadCloudSessions(user.uid, localSessionsById),
+        ]);
+
+        // Two-way merge: preserve both existing local items and cloud items
+        const cloudChunkIds = new Set(cloudChunks.map((c) => c.id));
+        const localOnlyChunks = localChunks.filter((c) => !cloudChunkIds.has(c.id));
+        if (localOnlyChunks.length > 0) {
+          await saveCloudMemoryChunksBatch(user.uid, localOnlyChunks);
+        }
+
+        const mergedChunks = [...localOnlyChunks, ...cloudChunks].sort(
+          (a, b) => b.updatedAt - a.updatedAt
+        );
+        if (mergedChunks.length > 0) {
+          await saveChunks(mergedChunks);
+        }
+        setChunks(mergedChunks);
+
+        // Hydrate missing vector embeddings locally in background for fast hybrid RAG
+        const missingEmbed = mergedChunks.filter((c) => c.embedding.length === 0).slice(0, 40);
+        if (missingEmbed.length > 0) {
+          embedTexts(
+            missingEmbed.map((c) => `${c.title}\n${c.tags.join(' ')}\n${c.content}`)
+          )
+            .then(async (vecs) => {
+              const updated = missingEmbed.map((c, idx) => ({
+                ...c,
+                embedding: vecs[idx] ?? [],
+              }));
+              await saveChunks(updated);
+              const updatedMap = new Map(updated.map((u) => [u.id, u]));
+              setChunks((prev) => prev.map((item) => updatedMap.get(item.id) ?? item));
+            })
+            .catch(() => {});
+        }
+
+        const cloudSessionIds = new Set(cloudSessions.map((s) => s.id));
+        const localOnlySessions = localSessions.filter((s) => !cloudSessionIds.has(s.id));
+        for (const sess of localOnlySessions) {
+          await saveCloudSession(user.uid, sess, false);
+        }
+
+        const mergedSessions = [...localOnlySessions, ...cloudSessions].sort(
+          (a, b) => b.createdAt - a.createdAt
+        );
+        for (const sess of cloudSessions) {
+          await saveSession(sess);
+        }
+        setSessions(mergedSessions);
+        setCloudSyncState('synced');
+      } catch (err) {
+        console.error('Cloud memory sync failed:', err);
+        setCloudSyncState('error');
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  const handleGoogleSignIn = useCallback(async () => {
+    try {
+      await signInWithGoogle();
+      showToast('Signed in — syncing your persistent Cloud Memory.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Sign-In was cancelled.';
+      showToast(msg);
+    }
+  }, [showToast]);
+
+  const handleGoogleSignOut = useCallback(async () => {
+    try {
+      await signOutUser();
+      setCloudSyncState('local');
+      showToast('Signed out. Local device cache remains available.');
+    } catch {
+      // Ignore
+    }
+  }, [showToast]);
+
   // Cleanup active capture/ws on unmount
   useEffect(() => {
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
       if (interimDebounceRef.current) window.clearTimeout(interimDebounceRef.current);
+      if (cloudPrefDebounceRef.current) window.clearTimeout(cloudPrefDebounceRef.current);
       cueAbortRef.current?.abort();
       micWsRef.current?.close();
       tabWsRef.current?.close();
@@ -265,109 +456,176 @@ export default function App() {
     setPreferences((prev) => {
       const next: UserPreferences = { ...prev, ...patch, id: 'default' };
       void savePreferences(next);
+
+      const uid = authUserRef.current?.uid;
+      if (uid) {
+        if (cloudPrefDebounceRef.current) {
+          window.clearTimeout(cloudPrefDebounceRef.current);
+        }
+        cloudPrefDebounceRef.current = window.setTimeout(() => {
+          void saveCloudPreferences(uid, next).catch(() => {});
+        }, 1200);
+      }
+
       return next;
     });
   }, []);
 
-  // Generate real-time grounded answer cue with zero-lag streaming (<300ms fast-race embedding)
-  const askQuestion = useCallback(async (rawQuestion: string) => {
-    const question = rawQuestion.trim();
-    if (!question) return;
+  const ensureScreenGrabber = useCallback(() => {
+    if (!screenGrabberRef.current) {
+      screenGrabberRef.current = new ScreenFrameGrabber();
+    }
+    return screenGrabberRef.current;
+  }, []);
 
-    cueAbortRef.current?.abort();
-    const controller = new AbortController();
-    cueAbortRef.current = controller;
-    isStreamingCueRef.current = true;
-
-    const currentStyle: AnswerStyle = preferencesRef.current.answerStyle;
-    const cueId = createId('cue');
-    const localChunks = chunksRef.current;
-
-    // Immediate synchronous local lexical retrieval (<2ms)
-    const initialCitations = searchKnowledgeVault(question, localChunks, undefined, 5);
-
-    const pendingCue: LiveCueItem = {
-      id: cueId,
-      question,
-      answer: '',
-      style: currentStyle,
-      citations: initialCitations,
-      createdAt: Date.now(),
-      isStreaming: true,
+  useEffect(() => {
+    return () => {
+      if (dedicatedScreenStreamRef.current) {
+        for (const t of dedicatedScreenStreamRef.current.getTracks()) t.stop();
+        dedicatedScreenStreamRef.current = null;
+      }
+      screenGrabberRef.current?.dispose();
     };
+  }, []);
 
-    setCues((prev) => [pendingCue, ...prev].slice(0, 12));
+  // Generate real-time grounded answer cue with zero-lag streaming + optional Screen Vision fusion
+  const askQuestion = useCallback(
+    async (
+      rawQuestion: string,
+      options?: {
+        screenFrame?: CapturedScreenFrame | null;
+        screenMode?: 'audio_fusion' | 'manual_snap' | 'auto_watch';
+      }
+    ) => {
+      const question = rawQuestion.trim();
+      const explicitFrame = options?.screenFrame ?? null;
+      if (!question && !explicitFrame) return;
 
-    try {
-      let bestCitations = initialCitations;
+      cueAbortRef.current?.abort();
+      const controller = new AbortController();
+      cueAbortRef.current = controller;
+      isStreamingCueRef.current = true;
 
-      // Fast-race semantic embedding (max 280ms wait so live answer streaming starts immediately!)
-      const hasEmbeddedChunks = localChunks.some((c) => c.embedding.length > 0);
-      if (hasEmbeddedChunks) {
-        const fastEmbedResult = await withTimeout(embedTexts([question]), 280);
-        const queryVec = fastEmbedResult?.[0];
-        if (!controller.signal.aborted && queryVec?.length) {
-          bestCitations = searchKnowledgeVault(question, localChunks, queryVec, 5);
-          setCues((prev) =>
-            prev.map((item) =>
-              item.id === cueId ? { ...item, citations: bestCitations } : item
-            )
-          );
+      // Audio + Screen Fusion: if Watch Screen is active and no explicit frame was supplied, silently grab one now
+      let attachedFrame: CapturedScreenFrame | null = explicitFrame;
+      let resolvedScreenMode: 'audio_fusion' | 'manual_snap' | 'auto_watch' | undefined =
+        explicitFrame ? options?.screenMode ?? 'manual_snap' : undefined;
+
+      if (!attachedFrame && screenWatchActiveRef.current) {
+        try {
+          const grabber = ensureScreenGrabber();
+          const snapped = await grabber.captureFrame(1536, 0.8);
+          if (snapped) {
+            attachedFrame = snapped;
+            resolvedScreenMode = 'audio_fusion';
+          }
+        } catch {
+          // Proceed with text-only answer if frame grab fails
         }
       }
 
       if (controller.signal.aborted) return;
 
-      const recentTranscript = formatTranscriptForPrompt(
-        liveTranscriptRef.current.slice(-10)
-      );
+      const currentStyle: AnswerStyle = preferencesRef.current.answerStyle;
+      const cueId = createId('cue');
+      const localChunks = chunksRef.current;
+      const displayQuestion =
+        question || 'Live Screen Analysis & Answer';
 
-      await streamAnswerCue({
-        question,
-        recentTranscript,
-        contextChunks: bestCitations.map((c) => c.chunk),
-        answerStyle: currentStyle,
-        role: sessionMetaRef.current.role || preferencesRef.current.targetRole,
-        company: sessionMetaRef.current.company || preferencesRef.current.targetCompany,
-        signal: controller.signal,
-        onChunk: (delta) => {
-          setCues((prev) =>
-            prev.map((item) =>
-              item.id === cueId ? { ...item, answer: item.answer + delta } : item
-            )
-          );
-        },
-      });
+      // Immediate synchronous local lexical retrieval (<2ms)
+      const initialCitations = question
+        ? searchKnowledgeVault(question, localChunks, undefined, 5)
+        : [];
 
-      setCues((prev) =>
-        prev.map((item) =>
-          item.id === cueId ? { ...item, isStreaming: false } : item
-        )
-      );
-    } catch (err) {
-      if (controller.signal.aborted) {
+      const pendingCue: LiveCueItem = {
+        id: cueId,
+        question: displayQuestion,
+        answer: '',
+        style: currentStyle,
+        citations: initialCitations,
+        createdAt: Date.now(),
+        isStreaming: true,
+        usedScreenVision: Boolean(attachedFrame),
+        screenTrigger: resolvedScreenMode,
+      };
+
+      setCues((prev) => [pendingCue, ...prev].slice(0, 12));
+
+      try {
+        let bestCitations = initialCitations;
+
+        // Fast-race semantic embedding (max 280ms wait so live answer streaming starts immediately!)
+        const hasEmbeddedChunks = Boolean(question) && localChunks.some((c) => c.embedding.length > 0);
+        if (hasEmbeddedChunks) {
+          const fastEmbedResult = await withTimeout(embedTexts([question]), 280);
+          const queryVec = fastEmbedResult?.[0];
+          if (!controller.signal.aborted && queryVec?.length) {
+            bestCitations = searchKnowledgeVault(question, localChunks, queryVec, 5);
+            setCues((prev) =>
+              prev.map((item) =>
+                item.id === cueId ? { ...item, citations: bestCitations } : item
+              )
+            );
+          }
+        }
+
+        if (controller.signal.aborted) return;
+
+        const recentTranscript = formatTranscriptForPrompt(
+          liveTranscriptRef.current.slice(-10)
+        );
+
+        await streamAnswerCue({
+          question,
+          recentTranscript,
+          contextChunks: bestCitations.map((c) => c.chunk),
+          answerStyle: currentStyle,
+          role: sessionMetaRef.current.role || preferencesRef.current.targetRole,
+          company: sessionMetaRef.current.company || preferencesRef.current.targetCompany,
+          screenImageBase64: attachedFrame?.base64,
+          screenImageMimeType: attachedFrame?.mimeType,
+          screenMode: resolvedScreenMode,
+          signal: controller.signal,
+          onChunk: (delta) => {
+            setCues((prev) =>
+              prev.map((item) =>
+                item.id === cueId ? { ...item, answer: item.answer + delta } : item
+              )
+            );
+          },
+        });
+
         setCues((prev) =>
           prev.map((item) =>
             item.id === cueId ? { ...item, isStreaming: false } : item
           )
         );
-        return;
-      }
+      } catch (err) {
+        if (controller.signal.aborted) {
+          setCues((prev) =>
+            prev.map((item) =>
+              item.id === cueId ? { ...item, isStreaming: false } : item
+            )
+          );
+          return;
+        }
 
-      const msg = err instanceof Error ? err.message : 'Failed to generate live answer.';
-      setCues((prev) =>
-        prev.map((item) =>
-          item.id === cueId
-            ? { ...item, isStreaming: false, error: msg }
-            : item
-        )
-      );
-    } finally {
-      if (cueAbortRef.current === controller) {
-        isStreamingCueRef.current = false;
+        const msg = err instanceof Error ? err.message : 'Failed to generate live answer.';
+        setCues((prev) =>
+          prev.map((item) =>
+            item.id === cueId
+              ? { ...item, isStreaming: false, error: msg }
+              : item
+          )
+        );
+      } finally {
+        if (cueAbortRef.current === controller) {
+          isStreamingCueRef.current = false;
+        }
       }
-    }
-  }, []);
+    },
+    [ensureScreenGrabber]
+  );
 
   const abortCue = useCallback(() => {
     cueAbortRef.current?.abort();
@@ -385,7 +643,223 @@ export default function App() {
     }
   }, [askQuestion]);
 
-  // Global Hotkey Listener: Ctrl/Cmd + Shift + H or double-Escape (camouflage), Alt + A (Answer Latest)
+  const stopDedicatedScreenStream = useCallback(() => {
+    if (dedicatedScreenStreamRef.current) {
+      for (const track of dedicatedScreenStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      dedicatedScreenStreamRef.current = null;
+    }
+  }, []);
+
+  const startDedicatedScreenWatch = useCallback(async (): Promise<boolean> => {
+    setScreenError(null);
+    const grabber = ensureScreenGrabber();
+
+    // 1. Electron desktop wrapper already has silent full-screen desktopCapturer access
+    if (getDesktopBridge()) {
+      setScreenWatchActive(true);
+      setScreenSourceLabel('Stealth Full Screen');
+      return true;
+    }
+
+    // 2. Reuse active Mic+Tab display video stream if already live (zero second picker!)
+    const sharedStream = captureRef.current?.getDisplayStream() ?? sharedDisplayStreamRef.current;
+    if (sharedStream && sharedStream.getVideoTracks().some((t) => t.readyState === 'live')) {
+      await grabber.attachStream(sharedStream);
+      const label = sharedStream.getVideoTracks()[0]?.label || 'Shared Tab / Screen';
+      setScreenWatchActive(true);
+      setScreenSourceLabel(label);
+      return true;
+    }
+
+    // 3. Prompt once to select Entire Screen (or Window/Tab)
+    const result = await requestDedicatedScreenStream();
+    if (!result.ok) {
+      if (result.reason !== 'cancelled') {
+        setScreenError(result.message);
+      } else {
+        showToast(result.message);
+      }
+      return false;
+    }
+
+    stopDedicatedScreenStream();
+    dedicatedScreenStreamRef.current = result.stream;
+    await grabber.attachStream(result.stream);
+    setScreenWatchActive(true);
+    setScreenSourceLabel(result.label);
+
+    const videoTrack = result.stream.getVideoTracks()[0];
+    if (videoTrack) {
+      videoTrack.onended = () => {
+        if (dedicatedScreenStreamRef.current === result.stream) {
+          dedicatedScreenStreamRef.current = null;
+        }
+        const fallbackShared = captureRef.current?.getDisplayStream() ?? null;
+        if (fallbackShared) {
+          void grabber.attachStream(fallbackShared);
+          setScreenSourceLabel(fallbackShared.getVideoTracks()[0]?.label || 'Shared Tab / Screen');
+        } else {
+          void grabber.attachStream(null);
+          setScreenWatchActive(false);
+          setAutoWatchScreen(false);
+          setScreenSourceLabel('');
+        }
+      };
+    }
+
+    showToast('Screen Watch active — QuietCue can now see your screen in real time.');
+    return true;
+  }, [ensureScreenGrabber, showToast, stopDedicatedScreenStream]);
+
+  const handleToggleScreenWatch = useCallback(async () => {
+    if (screenWatchActiveRef.current) {
+      stopDedicatedScreenStream();
+      setScreenWatchActive(false);
+      setAutoWatchScreen(false);
+      setScreenSourceLabel('');
+      screenGrabberRef.current?.resetChangeBaseline();
+      showToast('Screen Watch turned off.');
+      return;
+    }
+    await startDedicatedScreenWatch();
+  }, [showToast, startDedicatedScreenWatch, stopDedicatedScreenStream]);
+
+  const handleToggleAutoWatchScreen = useCallback(async () => {
+    if (!screenWatchActiveRef.current) {
+      const started = await startDedicatedScreenWatch();
+      if (!started) return;
+      setAutoWatchScreen(true);
+      screenGrabberRef.current?.resetChangeBaseline();
+      showToast('Auto-Watch enabled — QuietCue will answer automatically when a new problem appears on screen.');
+      return;
+    }
+
+    setAutoWatchScreen((prev) => {
+      const next = !prev;
+      if (next) {
+        screenGrabberRef.current?.resetChangeBaseline();
+        showToast('Auto-Watch enabled — monitoring screen changes hands-free.');
+      } else {
+        showToast('Auto-Watch paused (Screen Vision still attached to answers).');
+      }
+      return next;
+    });
+  }, [showToast, startDedicatedScreenWatch]);
+
+  const handleSnapAndAnswerScreen = useCallback(async () => {
+    if (isInspectingScreenRef.current) return;
+    setScreenError(null);
+
+    if (!screenWatchActiveRef.current) {
+      const started = await startDedicatedScreenWatch();
+      if (!started) return;
+    }
+
+    isInspectingScreenRef.current = true;
+    setIsInspectingScreen(true);
+    try {
+      const grabber = ensureScreenGrabber();
+      const frame = await grabber.captureFrame(1536, 0.84);
+      if (!frame) {
+        setScreenError(
+          'Could not read a live frame from your screen stream. Click "Watch Screen" to reconnect.'
+        );
+        return;
+      }
+
+      // If interviewer recently spoke a question, include it; otherwise inspect the screen directly
+      const recentSpoken = getRecentInterviewerUtterance(
+        liveTranscriptRef.current,
+        interimTextRef.current
+      );
+      const prompt = recentSpoken
+        ? `Look at my screen and help me answer this (recent speech: "${recentSpoken.slice(0, 180)}")`
+        : '';
+
+      await askQuestion(prompt, { screenFrame: frame, screenMode: 'manual_snap' });
+    } finally {
+      isInspectingScreenRef.current = false;
+      setIsInspectingScreen(false);
+    }
+  }, [askQuestion, ensureScreenGrabber, startDedicatedScreenWatch]);
+
+  // Continuous Auto-Watch Screen loop: runs lightweight local pixel-diff every 3.5s, only hits Gemini when screen changes!
+  useEffect(() => {
+    if (!screenWatchActive || !autoWatchScreen) return;
+
+    const timer = window.setInterval(async () => {
+      if (
+        !screenWatchActiveRef.current ||
+        !autoWatchScreenRef.current ||
+        isStreamingCueRef.current ||
+        isInspectingScreenRef.current
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastScreenCheckAtRef.current < 9000) return;
+
+      const grabber = ensureScreenGrabber();
+      const desktop = getDesktopBridge();
+
+      // Browser MediaStream (or Electron with stream): run 0-cost local pixel-diff first
+      if (grabber.hasLiveVideo()) {
+        const delta = await grabber.sampleVisualDelta();
+        if (delta < 0.085) return;
+      } else if (!desktop) {
+        return;
+      }
+
+      isInspectingScreenRef.current = true;
+      setIsInspectingScreen(true);
+      lastScreenCheckAtRef.current = Date.now();
+
+      try {
+        const frame = await grabber.captureFrame(1440, 0.8);
+        if (!frame) return;
+
+        const inspection = await inspectScreenChange({
+          screenImageBase64: frame.base64,
+          screenImageMimeType: frame.mimeType,
+          lastDetectedTopic: lastAutoScreenTopicRef.current,
+        });
+
+        if (
+          inspection.hasNewQuestion &&
+          inspection.detectedQuestion &&
+          autoWatchScreenRef.current &&
+          !isStreamingCueRef.current
+        ) {
+          lastAutoScreenTopicRef.current = inspection.detectedQuestion;
+          void askQuestion(inspection.detectedQuestion, {
+            screenFrame: frame,
+            screenMode: 'auto_watch',
+          });
+        }
+      } catch {
+        // Silent retry on next meaningful visual change
+      } finally {
+        isInspectingScreenRef.current = false;
+        setIsInspectingScreen(false);
+      }
+    }, 3500);
+
+    return () => window.clearInterval(timer);
+  }, [askQuestion, autoWatchScreen, ensureScreenGrabber, screenWatchActive]);
+
+  // Listen for Electron Stealth Desktop global hotkey (Ctrl/Cmd + Shift + S -> Snap & Answer Screen)
+  useEffect(() => {
+    const desktop = getDesktopBridge();
+    if (!desktop) return;
+    return desktop.onSnapScreenHotkey(() => {
+      void handleSnapAndAnswerScreen();
+    });
+  }, [handleSnapAndAnswerScreen]);
+
+  // Global Hotkey Listener: Ctrl/Cmd + Shift + H or double-Escape (camouflage), Alt + A (Answer Latest), Alt + S (See Screen)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
@@ -397,6 +871,12 @@ export default function App() {
       if (e.altKey && e.key.toLowerCase() === 'a') {
         e.preventDefault();
         handleAnswerLatest();
+        return;
+      }
+
+      if (e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSnapAndAnswerScreen();
         return;
       }
 
@@ -413,7 +893,7 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleAnswerLatest]);
+  }, [handleAnswerLatest, handleSnapAndAnswerScreen]);
 
   // Helper to auto-trigger a real-time cue safely with deduplication
   const maybeAutoAnswer = useCallback(
@@ -691,6 +1171,21 @@ export default function App() {
             'Tab audio sharing ended. Continuing with microphone — click "Attach Tab Audio" to reconnect.'
           );
         },
+        onDisplayStreamChange: (stream) => {
+          sharedDisplayStreamRef.current = stream;
+          const grabber = ensureScreenGrabber();
+          if (stream && !dedicatedScreenStreamRef.current) {
+            void grabber.attachStream(stream);
+            const label = stream.getVideoTracks()[0]?.label || 'Shared Tab / Screen';
+            setScreenWatchActive(true);
+            setScreenSourceLabel(label);
+          } else if (!stream && !dedicatedScreenStreamRef.current && !getDesktopBridge()) {
+            void grabber.attachStream(null);
+            setScreenWatchActive(false);
+            setAutoWatchScreen(false);
+            setScreenSourceLabel('');
+          }
+        },
       });
 
       captureRef.current = capture;
@@ -739,7 +1234,7 @@ export default function App() {
           : 'Unable to access microphone. Please allow microphone permission in your browser.'
       );
     }
-  }, [maybeAutoAnswer, openTranscriptionSocket, selectedDeviceId]);
+  }, [ensureScreenGrabber, maybeAutoAnswer, openTranscriptionSocket, selectedDeviceId]);
 
   // Shared pipeline: analyze transcript, embed chunks, persist locally to IndexedDB
   const finalizeAndIndexSession = useCallback(
@@ -829,6 +1324,14 @@ export default function App() {
 
       await saveSession(newSession);
       await saveChunks(fullChunks);
+
+      const uid = authUserRef.current?.uid;
+      if (uid) {
+        await Promise.all([
+          saveCloudSession(uid, newSession, false),
+          saveCloudMemoryChunksBatch(uid, fullChunks),
+        ]).catch(() => {});
+      }
 
       setSessions((prev) => [newSession, ...prev]);
       setChunks((prev) => [...fullChunks, ...prev]);
@@ -1038,6 +1541,13 @@ export default function App() {
         }));
 
         await saveChunks(fileChunks);
+
+        const uid = authUserRef.current?.uid;
+        if (uid) {
+          onProgress(`Saving ${fileChunks.length} memory chunks to Cloud Memory...`);
+          await saveCloudMemoryChunksBatch(uid, fileChunks).catch(() => {});
+        }
+
         newlyIndexed.push(...fileChunks);
         filesProcessed++;
       }
@@ -1045,9 +1555,11 @@ export default function App() {
       if (newlyIndexed.length > 0) {
         setChunks((prev) => [...newlyIndexed, ...prev]);
         showToast(
-          `Imported ${newlyIndexed.length} indexed ${
+          `Saved ${newlyIndexed.length} indexed memory ${
             newlyIndexed.length === 1 ? 'chunk' : 'chunks'
-          } from ${filesProcessed} ${filesProcessed === 1 ? 'file' : 'files'}.`
+          } from ${filesProcessed} ${filesProcessed === 1 ? 'file' : 'files'}${
+            authUserRef.current ? ' (Local + Cloud Memory)' : ''
+          }.`
         );
       }
 
@@ -1058,10 +1570,19 @@ export default function App() {
 
   const handleDeleteSession = useCallback(
     async (sessionId: string) => {
+      const associatedChunkIds = chunksRef.current
+        .filter((c) => c.sessionId === sessionId)
+        .map((c) => c.id);
       await deleteSessionAndChunks(sessionId);
+
+      const uid = authUserRef.current?.uid;
+      if (uid) {
+        await deleteCloudSessionAndChunks(uid, sessionId, associatedChunkIds).catch(() => {});
+      }
+
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
       setChunks((prev) => prev.filter((c) => c.sessionId !== sessionId));
-      showToast('Session and associated local chunks deleted.');
+      showToast('Session and associated memory chunks deleted.');
     },
     [showToast]
   );
@@ -1106,6 +1627,13 @@ export default function App() {
 
       await saveChunk(newChunk);
       await saveSession(updatedSession);
+      const uid = authUserRef.current?.uid;
+      if (uid) {
+        await Promise.all([
+          saveCloudMemoryChunk(uid, newChunk, false),
+          saveCloudSession(uid, updatedSession, true),
+        ]).catch(() => {});
+      }
       setChunks((prev) => [newChunk, ...prev]);
       setSessions((prev) =>
         prev.map((s) => (s.id === session.id ? updatedSession : s))
@@ -1149,12 +1677,16 @@ export default function App() {
       };
 
       await saveChunk(record);
+      const uid = authUserRef.current?.uid;
+      if (uid) {
+        await saveCloudMemoryChunk(uid, record, Boolean(existing)).catch(() => {});
+      }
       setChunks((prev) =>
         existing
           ? prev.map((c) => (c.id === record.id ? record : c))
           : [record, ...prev]
       );
-      showToast(existing ? 'Vault entry updated and re-indexed.' : 'Reference note embedded locally.');
+      showToast(existing ? 'Memory entry updated and synced.' : 'Memory entry saved and embedded.');
     },
     [showToast]
   );
@@ -1162,8 +1694,12 @@ export default function App() {
   const handleDeleteChunk = useCallback(
     async (chunkId: string) => {
       await deleteChunk(chunkId);
+      const uid = authUserRef.current?.uid;
+      if (uid) {
+        await deleteCloudMemoryChunk(uid, chunkId).catch(() => {});
+      }
       setChunks((prev) => prev.filter((c) => c.id !== chunkId));
-      showToast('Entry removed from local vault.');
+      showToast('Entry removed from memory vault.');
     },
     [showToast]
   );
@@ -1179,7 +1715,7 @@ export default function App() {
     link.download = `quietcue-vault-${new Date().toISOString().slice(0, 10)}.json`;
     link.click();
     URL.revokeObjectURL(url);
-    showToast('Local vault backup exported.');
+    showToast('Vault backup exported.');
   }, [showToast]);
 
   const handleImportVault = useCallback(
@@ -1192,17 +1728,32 @@ export default function App() {
         getAllChunks(),
         getPreferences(),
       ]);
+      const uid = authUserRef.current?.uid;
+      if (uid) {
+        await saveCloudMemoryChunksBatch(uid, loadedChunks).catch(() => {});
+        for (const sess of loadedSessions) {
+          await saveCloudSession(uid, sess, false).catch(() => {});
+        }
+      }
       setSessions(loadedSessions);
       setChunks(loadedChunks);
       setPreferences(loadedPrefs);
       showToast(
-        `Imported ${stats.sessionsImported} sessions and ${stats.chunksImported} vault entries.`
+        `Imported ${stats.sessionsImported} sessions and ${stats.chunksImported} memory entries.`
       );
     },
     [showToast]
   );
 
   const handleWipeVault = useCallback(async () => {
+    const uid = authUserRef.current?.uid;
+    if (uid) {
+      await wipeCloudUserMemory(
+        uid,
+        sessions.map((s) => s.id),
+        chunksRef.current.map((c) => c.id)
+      ).catch(() => {});
+    }
     await wipeAllVaultData();
     setSessions([]);
     setChunks([]);
@@ -1210,8 +1761,8 @@ export default function App() {
     setSelectedSessionId(null);
     setCues([]);
     setLiveTranscript([]);
-    showToast('All local vault data permanently erased.');
-  }, [showToast]);
+    showToast('All stored memory data permanently erased.');
+  }, [sessions, showToast]);
 
   const breadcrumbLabel = (() => {
     if (activeTab === 'studio') return 'Live Studio';
@@ -1282,6 +1833,12 @@ export default function App() {
     onAnswerLatest: handleAnswerLatest,
     onAskQuestion: askQuestion,
     onAbortCue: abortCue,
+    screenWatchActive,
+    autoWatchScreen,
+    isInspectingScreen,
+    onToggleScreenWatch: handleToggleScreenWatch,
+    onToggleAutoWatchScreen: handleToggleAutoWatchScreen,
+    onSnapAndAnswerScreen: handleSnapAndAnswerScreen,
   };
 
   if (headlessMode) {
@@ -1291,7 +1848,9 @@ export default function App() {
           {...headlessProps}
           variant="in_app"
           onTriggerCamouflage={() => setCamouflageActive(true)}
-          onExit={() => setHeadlessMode(false)}
+          onExit={() => {
+            void exitStealthOverlay();
+          }}
         />
         {camouflageActive && (
           <CamouflageOverlay
@@ -1379,15 +1938,56 @@ export default function App() {
             })}
           </nav>
 
-          {/* Discreet Sidebar Footer */}
-          <div className="border-t border-white/[0.08] px-4 py-3.5 space-y-2 text-xs text-[#94A3B8]">
-            <div className="flex items-center justify-between">
-              <span>Answer latest</span>
-              <span className="font-mono text-[#CBD5E1]">Alt + A</span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span>Quick hide</span>
-              <span className="font-mono text-[#CBD5E1]">⌘⇧H / Esc×2</span>
+          {/* Persistent Cloud Memory Account & Hotkey Footer */}
+          <div className="border-t border-white/[0.08] px-3.5 py-3 space-y-3">
+            {authUser ? (
+              <div className="rounded-lg border border-white/[0.08] bg-[#111827] px-3 py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-[#E2E8F0] truncate">
+                    <Cloud className="h-3.5 w-3.5 text-[#60A5FA] shrink-0" />
+                    <span className="truncate">{authUser.displayName || authUser.email}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignOut}
+                    title="Sign out of Cloud Memory"
+                    className="text-[#94A3B8] hover:text-white shrink-0"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#94A3B8]">
+                  {cloudSyncState === 'syncing'
+                    ? 'Syncing Cloud Memory...'
+                    : cloudSyncState === 'error'
+                      ? 'Sync paused · Saved locally'
+                      : 'Cloud Memory synced'}
+                </p>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                className="w-full flex items-center justify-center gap-2 rounded-lg border border-[#3B82F6]/35 bg-[#3B82F6]/10 px-3 py-2 text-xs font-medium text-[#93C5FD] hover:bg-[#3B82F6]/20 transition-colors whitespace-nowrap"
+              >
+                <LogIn className="h-3.5 w-3.5 shrink-0" />
+                Sign In for Cloud Memory
+              </button>
+            )}
+
+            <div className="space-y-1.5 px-0.5 text-xs text-[#94A3B8]">
+              <div className="flex items-center justify-between">
+                <span>See screen</span>
+                <span className="font-mono text-[#CBD5E1]">Alt + S</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>Answer latest</span>
+                <span className="font-mono text-[#CBD5E1]">Alt + A</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span>Quick hide</span>
+                <span className="font-mono text-[#CBD5E1]">⌘⇧H / Esc×2</span>
+              </div>
             </div>
           </div>
       </aside>
@@ -1395,8 +1995,24 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Top Bar Contract: Breadcrumb on left, at most 2 single-line controls on right */}
-        <header className="h-12 shrink-0 border-b border-white/[0.08] bg-[#0B0F17] px-5 flex items-center justify-between gap-6">
-          <div className="flex items-center gap-4 min-w-0">
+        <header
+          style={
+            isElectronDesktop
+              ? ({ WebkitAppRegion: 'drag' } as React.CSSProperties)
+              : undefined
+          }
+          className={`h-12 shrink-0 border-b border-white/[0.08] bg-[#0B0F17] px-5 flex items-center justify-between gap-6 ${
+            isElectronDesktop ? 'pr-36' : ''
+          }`}
+        >
+          <div
+            style={
+              isElectronDesktop
+                ? ({ WebkitAppRegion: 'no-drag' } as React.CSSProperties)
+                : undefined
+            }
+            className="flex items-center gap-4 min-w-0"
+          >
             <div className="flex md:hidden items-center gap-1">
               {navItems.map((item) => {
                 const Icon = item.icon;
@@ -1438,7 +2054,14 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div
+            style={
+              isElectronDesktop
+                ? ({ WebkitAppRegion: 'no-drag' } as React.CSSProperties)
+                : undefined
+            }
+            className="flex items-center gap-2.5 shrink-0"
+          >
             <button
               type="button"
               onClick={() => setCamouflageActive(true)}
@@ -1531,9 +2154,20 @@ export default function App() {
               pipError={pip.pipError}
               onToggleFloatingOverlay={handleToggleFloatingOverlay}
               onClearPipError={pip.clearError}
-              onEnterHeadlessMode={() => setHeadlessMode(true)}
+              onEnterHeadlessMode={() => {
+                void enterStealthOverlay();
+              }}
               onOpenVault={() => setActiveTab('vault')}
               onOpenPrivacyDesktop={() => setActiveTab('privacy')}
+              screenWatchActive={screenWatchActive}
+              screenSourceLabel={screenSourceLabel}
+              autoWatchScreen={autoWatchScreen}
+              isInspectingScreen={isInspectingScreen}
+              screenError={screenError}
+              onToggleScreenWatch={handleToggleScreenWatch}
+              onToggleAutoWatchScreen={handleToggleAutoWatchScreen}
+              onSnapAndAnswerScreen={handleSnapAndAnswerScreen}
+              onClearScreenError={() => setScreenError(null)}
             />
           ) : activeTab === 'sessions' ? (
             <SessionsView

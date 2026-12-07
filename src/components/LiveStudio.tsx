@@ -7,6 +7,7 @@ import {
   BookOpen,
   Check,
   Copy,
+  Eye,
   Layers,
   Loader2,
   Maximize2,
@@ -17,6 +18,7 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  ScanEye,
   Send,
   SlidersHorizontal,
   Square,
@@ -104,6 +106,15 @@ interface LiveStudioProps {
   onEnterHeadlessMode: () => void;
   onOpenVault: () => void;
   onOpenPrivacyDesktop: () => void;
+  screenWatchActive: boolean;
+  screenSourceLabel: string;
+  autoWatchScreen: boolean;
+  isInspectingScreen: boolean;
+  screenError: string | null;
+  onToggleScreenWatch: () => void;
+  onToggleAutoWatchScreen: () => void;
+  onSnapAndAnswerScreen: () => void;
+  onClearScreenError: () => void;
 }
 
 export function LiveStudio({
@@ -151,6 +162,15 @@ export function LiveStudio({
   onEnterHeadlessMode,
   onOpenVault,
   onOpenPrivacyDesktop,
+  screenWatchActive,
+  screenSourceLabel,
+  autoWatchScreen,
+  isInspectingScreen,
+  screenError,
+  onToggleScreenWatch,
+  onToggleAutoWatchScreen,
+  onSnapAndAnswerScreen,
+  onClearScreenError,
 }: LiveStudioProps) {
   const prefersReducedMotion = useReducedMotion();
   const [questionInput, setQuestionInput] = useState('');
@@ -426,6 +446,40 @@ export function LiveStudio({
 
             <button
               type="button"
+              onClick={onToggleScreenWatch}
+              title={
+                screenWatchActive
+                  ? `Watching: ${screenSourceLabel} (automatically attached to answers). Click to stop watching.`
+                  : 'Let QuietCue see your whole screen so answers read code, slides, diagrams, and prompts'
+              }
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                screenWatchActive
+                  ? 'border-[#16A34A]/45 bg-[#16A34A]/15 text-[#86EFAC] hover:bg-[#16A34A]/20'
+                  : 'border-white/[0.1] bg-[#0B0F17] text-[#CBD5E1] hover:text-white hover:border-white/[0.2]'
+              }`}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              {screenWatchActive ? 'Watching Screen' : 'Watch Screen'}
+            </button>
+
+            {screenWatchActive && (
+              <button
+                type="button"
+                onClick={onToggleAutoWatchScreen}
+                title="Automatically detect new coding problems, slides, or questions whenever your screen changes"
+                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  autoWatchScreen
+                    ? 'border-[#3B82F6]/45 bg-[#3B82F6]/15 text-[#93C5FD]'
+                    : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <ScanEye className="h-3.5 w-3.5" />
+                Auto-Watch: {autoWatchScreen ? 'On' : 'Off'}
+              </button>
+            )}
+
+            <button
+              type="button"
               onClick={onToggleFloatingOverlay}
               title="Pop out an always-on-top floating answer window over Zoom, Meet, or Teams"
               className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
@@ -588,6 +642,39 @@ export function LiveStudio({
                   Retry Tab Audio
                 </button>
               )}
+            </div>
+          </div>
+        )}
+        {screenError && (
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#3B82F6]/35 bg-[#172033] px-3 py-1.5 text-xs text-[#CBD5E1]">
+            <div className="flex items-center gap-2 min-w-0">
+              <ScanEye className="h-3.5 w-3.5 text-[#60A5FA] shrink-0" />
+              <span>{screenError}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyStandaloneUrl}
+                className="inline-flex items-center gap-1 rounded border border-white/[0.15] bg-[#0B0F17] px-2 py-0.5 text-xs text-[#E2E8F0] hover:text-white whitespace-nowrap"
+              >
+                {copiedAppUrl ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                {copiedAppUrl ? 'URL Copied' : 'Copy Standalone URL'}
+              </button>
+              <button
+                type="button"
+                onClick={onOpenPrivacyDesktop}
+                className="text-xs font-medium text-[#60A5FA] hover:text-[#93C5FD] whitespace-nowrap"
+              >
+                Desktop Stealth App
+              </button>
+              <button
+                type="button"
+                onClick={onClearScreenError}
+                aria-label="Dismiss screen watch notice"
+                className="text-[#94A3B8] hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           </div>
         )}
@@ -826,7 +913,21 @@ export function LiveStudio({
                       <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-white/[0.08]">
                         <div className="space-y-1.5 min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2 text-xs text-[#94A3B8]">
-                            <span className="font-medium text-[#93C5FD]">Interviewer Question</span>
+                            <span className="font-medium text-[#93C5FD]">
+                              {activeCue.screenTrigger === 'manual_snap' ||
+                              activeCue.screenTrigger === 'auto_watch'
+                                ? 'On-Screen Problem'
+                                : 'Interviewer Question'}
+                            </span>
+                            {activeCue.usedScreenVision && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-[#86EFAC] inline-flex items-center gap-1 font-medium">
+                                  <ScanEye className="h-3 w-3" />
+                                  Screen Vision
+                                </span>
+                              </>
+                            )}
                             <span aria-hidden="true">·</span>
                             <span>
                               {activeCue.style === 'star_framework'
@@ -1062,6 +1163,20 @@ export function LiveStudio({
                 placeholder="Ask or paste any interviewer question for an instant hands-free answer..."
                 className="flex-1 rounded-lg border border-white/[0.1] bg-[#0B0F17] px-3.5 py-2 text-sm text-[#F1F5F9] placeholder:text-[#64748B] focus:border-[#3B82F6] focus:outline-none"
               />
+              <button
+                type="button"
+                disabled={isInspectingScreen}
+                onClick={onSnapAndAnswerScreen}
+                title="Capture your whole screen right now and answer visible code, slides, or questions (Alt + S)"
+                className="flex items-center gap-1.5 rounded-lg border border-[#3B82F6]/45 bg-[#3B82F6]/15 px-3 py-2 text-xs font-medium text-[#BFDBFE] hover:bg-[#3B82F6]/25 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                {isInspectingScreen ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ScanEye className="h-3.5 w-3.5" />
+                )}
+                See Screen
+              </button>
               <button
                 type="button"
                 disabled={!hasLatestSpeech}

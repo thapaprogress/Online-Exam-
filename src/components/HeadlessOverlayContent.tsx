@@ -4,12 +4,14 @@ import {
   ArrowUp,
   Check,
   Copy,
+  Eye,
   EyeOff,
   Loader2,
   Mic,
   MonitorSpeaker,
   Pause,
   Play,
+  ScanEye,
   Send,
   Square,
   StopCircle,
@@ -60,6 +62,12 @@ interface HeadlessOverlayContentProps {
   onAnswerLatest: () => void;
   onAskQuestion: (question: string) => void;
   onAbortCue: () => void;
+  screenWatchActive: boolean;
+  autoWatchScreen: boolean;
+  isInspectingScreen: boolean;
+  onToggleScreenWatch: () => void;
+  onToggleAutoWatchScreen: () => void;
+  onSnapAndAnswerScreen: () => void;
   onTriggerCamouflage?: () => void;
   onExit: () => void;
 }
@@ -88,6 +96,12 @@ export function HeadlessOverlayContent({
   onAnswerLatest,
   onAskQuestion,
   onAbortCue,
+  screenWatchActive,
+  autoWatchScreen,
+  isInspectingScreen,
+  onToggleScreenWatch,
+  onToggleAutoWatchScreen,
+  onSnapAndAnswerScreen,
   onTriggerCamouflage,
   onExit,
 }: HeadlessOverlayContentProps) {
@@ -304,6 +318,43 @@ export function HeadlessOverlayContent({
         >
           <button
             type="button"
+            onClick={onSnapAndAnswerScreen}
+            disabled={isInspectingScreen}
+            title="See entire screen and answer what is on screen right now (Alt + S)"
+            className="flex items-center gap-1 rounded-md border border-[#3B82F6]/45 bg-[#3B82F6]/15 px-2 py-1 text-[11px] font-medium text-[#BFDBFE] hover:bg-[#3B82F6]/25 disabled:opacity-50 transition-colors whitespace-nowrap"
+          >
+            {isInspectingScreen ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <ScanEye className="h-3 w-3" />
+            )}
+            See Screen
+          </button>
+
+          <button
+            type="button"
+            onClick={screenWatchActive ? onToggleAutoWatchScreen : onToggleScreenWatch}
+            title={
+              screenWatchActive
+                ? autoWatchScreen
+                  ? 'Auto-Watch active (answers automatically when screen changes) — click to pause'
+                  : 'Screen Watch connected — click to enable Auto-Watch on screen changes'
+                : 'Enable Screen Watch so answers can see your whole screen'
+            }
+            className={`flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+              screenWatchActive && autoWatchScreen
+                ? 'border-[#16A34A]/45 bg-[#16A34A]/15 text-[#86EFAC]'
+                : screenWatchActive
+                  ? 'border-[#3B82F6]/35 bg-[#3B82F6]/10 text-[#93C5FD]'
+                  : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:text-white'
+            }`}
+          >
+            <Eye className="h-3 w-3" />
+            {screenWatchActive ? (autoWatchScreen ? 'Auto-Eye' : 'Eye On') : 'Watch'}
+          </button>
+
+          <button
+            type="button"
             disabled={!hasLatestSpeech}
             onClick={onAnswerLatest}
             title="Answer latest speech (Alt + A)"
@@ -436,7 +487,21 @@ export function HeadlessOverlayContent({
                 <div className="flex items-start justify-between gap-3 pb-3 border-b border-white/[0.08]">
                   <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#94A3B8]">
-                      <span className="text-[#93C5FD] font-medium">Question</span>
+                      <span className="text-[#93C5FD] font-medium">
+                        {activeCue.screenTrigger === 'manual_snap' ||
+                        activeCue.screenTrigger === 'auto_watch'
+                          ? 'Screen Question'
+                          : 'Question'}
+                      </span>
+                      {activeCue.usedScreenVision && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-[#86EFAC] inline-flex items-center gap-1">
+                            <ScanEye className="h-3 w-3" />
+                            Screen Vision
+                          </span>
+                        </>
+                      )}
                       {activeCue.isStreaming && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -585,10 +650,10 @@ export function HeadlessOverlayContent({
           <div className="flex items-center justify-between gap-3 text-[11px] text-[#64748B] max-w-3xl mx-auto">
             <span>
               {variant === 'pip'
-                ? 'Invisible when sharing a specific window or tab · Hover to pause scroll'
+                ? 'Alt+S snap screen · Invisible when sharing a window/tab · Hover to pause'
                 : isElectronDesktop
-                  ? 'OS Content Protection active · ⌘⇧H hide · ⌘⇧I click-through'
-                  : 'Headless answer-only view · Hover to pause scroll · ⌘⇧H camouflage'}
+                  ? 'OS Content Protection · ⌘⇧S snap screen · ⌘⇧H hide · ⌘⇧I click-through'
+                  : 'Alt+S snap screen · Hover to pause scroll · ⌘⇧H camouflage'}
             </span>
             <button
               type="button"

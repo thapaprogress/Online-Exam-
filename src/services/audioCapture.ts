@@ -17,6 +17,7 @@ export interface ActiveAudioCapture {
     status: TabAudioStatus;
     message?: string;
   }>;
+  getDisplayStream: () => MediaStream | null;
   stop: () => Promise<{ audioBlob: Blob | null; mimeType: string }>;
 }
 
@@ -192,6 +193,7 @@ export async function startDualAudioCapture(params: {
   onTabPcmChunk: (base64Pcm16k: string) => void;
   onInterviewerSpeechChange?: (speaking: boolean) => void;
   onTabTrackEnded?: () => void;
+  onDisplayStreamChange?: (stream: MediaStream | null) => void;
 }): Promise<ActiveAudioCapture> {
   let tabStream: MediaStream | null = null;
   let hasTabAudio = false;
@@ -341,6 +343,7 @@ export async function startDualAudioCapture(params: {
 
     hasTabAudio = true;
     tabAudioStatus = 'connected';
+    params.onDisplayStreamChange?.(stream);
 
     const audioTrack = stream.getAudioTracks()[0];
     if (audioTrack) {
@@ -351,6 +354,8 @@ export async function startDualAudioCapture(params: {
         resetVad();
         // Clean up any remaining tracks on the ended display stream
         for (const t of stream.getTracks()) t.stop();
+        tabStream = null;
+        params.onDisplayStreamChange?.(null);
         params.onTabTrackEnded?.();
       };
     }
@@ -452,6 +457,8 @@ export async function startDualAudioCapture(params: {
     for (const track of micStream.getTracks()) track.stop();
     if (tabStream) {
       for (const track of tabStream.getTracks()) track.stop();
+      tabStream = null;
+      params.onDisplayStreamChange?.(null);
     }
 
     try {
@@ -466,12 +473,21 @@ export async function startDualAudioCapture(params: {
     };
   };
 
+  const getDisplayStream = () => {
+    if (!tabStream) return null;
+    const liveVideo = tabStream
+      .getVideoTracks()
+      .some((t) => t.readyState === 'live');
+    return liveVideo ? tabStream : null;
+  };
+
   return {
     analyser,
     hasTabAudio,
     tabAudioStatus,
     warningMessage,
     attachTabAudio,
+    getDisplayStream,
     stop,
   };
 }

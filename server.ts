@@ -13,32 +13,48 @@ import {
   Type,
 } from '@google/genai';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+// Resolve directory cleanly in both ESM (tsx server.ts) and CJS (esbuild desktop bundle)
+const CURRENT_DIR =
+  typeof __dirname !== 'undefined'
+    ? __dirname
+    : path.dirname(fileURLToPath(import.meta.url));
 
-const PORT = Number(process.env.PORT) || 3000;
-const IS_PROD = process.env.NODE_ENV === 'production';
+const DEFAULT_PORT = Number(process.env.PORT) || 3000;
+const DEFAULT_IS_PROD = process.env.NODE_ENV === 'production';
+
+function createAiClient() {
+  return new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function createLiveAiClient() {
+  return new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
 
 // Shared Gemini client for unary, streaming, transcription, and embedding calls
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+let ai = createAiClient();
 
 // Dedicated v1beta Gemini client required for Live API (gemini-3.5-transcribe-live)
-const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+let liveAi = createLiveAiClient();
+
+export function refreshGeminiClients() {
+  ai = createAiClient();
+  liveAi = createLiveAiClient();
+}
 
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const msg = err instanceof Error ? err.message : String(err);
@@ -102,16 +118,21 @@ async function withTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Pro
 }
 
 const app = express();
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({ limit: '20mb' }));
 
 // In-memory upload buffer only (zero server disk persistence)
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 30 * 1024 * 1024 },
+  limits: { fileSize: 50 * 1024 * 1024 },
 });
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', stateless: true });
+  res.json({
+    status: 'ok',
+    stateless: true,
+    embedded: process.env.QUIETCUE_EMBEDDED === '1',
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+  });
 });
 
 // 1. Pre-recorded / uploaded audio transcription (gemini-3.5-transcribe)
@@ -330,8 +351,121 @@ app.post('/api/embed', async (req, res) => {
   }
 });
 
-// 3b. Extract structured knowledge chunks from uploaded documents (PDF, TXT, MD, CSV, JSON, Images, Audio)
+const EXTRACT_CHUNKS_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    chunks: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING },
+          sourceType: { type: Type.STRING },
+          content: { type: Type.STRING },
+          tags: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+        },
+        required: ['title', 'sourceType', 'content', 'tags'],
+      },
+    },
+  },
+  required: ['chunks'],
+};
+
+function buildExtractionPrompt(originalName: string, sourceMaterial?: string): string {
+  return `Extract reusable interview knowledge chunks from the uploaded file "${originalName}" for a job candidate's searchable interview memory vault.
+
+Split the document into 2 to 10 focused, self-contained knowledge chunks covering every major section (for example: thesis/research architecture, methodology, algorithms/models, datasets, evaluation metrics, work roles, measurable achievements, STAR stories, or domain notes).
+For each chunk return:
+- title: concise, descriptive title (under 80 characters)
+- sourceType: "star_story" if it describes a specific project/behavioral accomplishment with context/actions/results, "interview" if it's from a past interview/transcript, otherwise "prep_note"
+- content: clean, factual, dense reference text (up to 1800 characters) preserving concrete metrics, technology names, equations/models, and outcomes verbatim (do not invent facts)
+- tags: 2 to 6 short topic tags
+
+${sourceMaterial ? `File Content:\n${sourceMaterial.slice(0, 120000)}` : 'Analyze the attached document/image thoroughly and extract all relevant facts, metrics, roles, skills, architectures, and project details.'}`;
+}
+
+async function runChunkExtraction(
+  parts: Array<
+    | { text: string }
+    | { inlineData: { mimeType: string; data: string } }
+    | { fileData: { mimeType: string; fileUri: string } }
+  >
+) {
+  const invoke = (model: string, level: ThinkingLevel) =>
+    ai.models.generateContent({
+      model,
+      contents: { parts },
+      config: {
+        systemInstruction:
+          'You extract crisp, factual, well-structured knowledge chunks from candidate resumes, research papers, theses, project specs, notes, and interview materials without fabricating details.',
+        thinkingConfig: { thinkingLevel: level },
+        responseMimeType: 'application/json',
+        responseSchema: EXTRACT_CHUNKS_SCHEMA,
+      },
+    });
+
+  const response = await withTransientRetry(() => invoke('gemini-4-hydrogen', ThinkingLevel.LOW)).catch(
+    (err) => {
+      if (isTransientError(err)) {
+        return withTransientRetry(() => invoke('gemini-3.1-flash-lite', ThinkingLevel.LOW));
+      }
+      throw err;
+    }
+  );
+
+  const parsed = JSON.parse((response.text ?? '{"chunks":[]}').trim()) as {
+    chunks?: { title: string; sourceType: string; content: string; tags: string[] }[];
+  };
+
+  return (parsed.chunks ?? [])
+    .filter((c) => c && c.title?.trim() && c.content?.trim())
+    .map((c) => ({
+      title: c.title.trim().slice(0, 120),
+      sourceType:
+        c.sourceType === 'star_story' || c.sourceType === 'interview'
+          ? c.sourceType
+          : 'prep_note',
+      content: c.content.trim().slice(0, 4000),
+      tags: Array.isArray(c.tags)
+        ? c.tags
+            .filter((t) => typeof t === 'string' && t.trim().length > 0)
+            .map((t) => t.trim().slice(0, 40))
+            .slice(0, 6)
+        : [],
+    }));
+}
+
+// 3a. Fast JSON extraction for browser-extracted PDFs & text documents (bypasses large binary upload limits)
+app.post('/api/extract-text', async (req, res) => {
+  try {
+    const { filename, text } = req.body as { filename?: string; text?: string };
+    const cleanText = typeof text === 'string' ? text.trim() : '';
+    const originalName = typeof filename === 'string' && filename.trim() ? filename.trim() : 'document';
+
+    if (cleanText.length < 20) {
+      res.status(400).json({ error: `Not enough readable text found in ${originalName}.` });
+      return;
+    }
+
+    const chunks = await runChunkExtraction([{ text: buildExtractionPrompt(originalName, cleanText) }]);
+    if (chunks.length === 0) {
+      res.status(422).json({ error: `Could not extract usable knowledge chunks from ${originalName}.` });
+      return;
+    }
+
+    res.json({ chunks });
+  } catch (err) {
+    const formatted = formatGeminiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 3b. Extract structured knowledge chunks from uploaded binary files (Scanned PDF, Images, Audio, Docs)
 app.post('/api/extract-document', upload.single('file'), async (req, res) => {
+  let uploadedGeminiFileName: string | null = null;
   try {
     if (!req.file) {
       res.status(400).json({ error: 'No file uploaded.' });
@@ -356,7 +490,21 @@ app.post('/api/extract-document', upload.single('file'), async (req, res) => {
     }
 
     let sourceMaterial = '';
-    const contentParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+    const contentParts: Array<
+      | { text: string }
+      | { inlineData: { mimeType: string; data: string } }
+      | { fileData: { mimeType: string; fileUri: string } }
+    > = [];
+
+    const uploadViaFilesApi = async (resolvedMime: string) => {
+      const blob = new Blob([new Uint8Array(req.file!.buffer)], { type: resolvedMime });
+      const uploaded = await ai.files.upload({
+        file: blob,
+        config: { mimeType: resolvedMime, displayName: originalName.slice(0, 120) },
+      });
+      uploadedGeminiFileName = uploaded.name ?? null;
+      return uploaded.uri ?? '';
+    };
 
     if (isAudio) {
       const normalizedMime =
@@ -365,13 +513,15 @@ app.post('/api/extract-document', upload.single('file'), async (req, res) => {
           : mimeType === 'application/octet-stream'
             ? 'audio/mp3'
             : mimeType;
+      const audioPart =
+        req.file.size > 4 * 1024 * 1024
+          ? { fileData: { mimeType: normalizedMime, fileUri: await uploadViaFilesApi(normalizedMime) } }
+          : { inlineData: { mimeType: normalizedMime, data: req.file.buffer.toString('base64') } };
+
       const transcribeResp = await ai.models.generateContent({
         model: 'gemini-3.5-transcribe',
         contents: {
-          parts: [
-            { inlineData: { mimeType: normalizedMime, data: req.file.buffer.toString('base64') } },
-            { text: 'Transcribe this audio recording accurately verbatim.' },
-          ],
+          parts: [audioPart, { text: 'Transcribe this audio recording accurately verbatim.' }],
         },
       });
       sourceMaterial = (transcribeResp.text ?? '').trim();
@@ -386,7 +536,6 @@ app.post('/api/extract-document', upload.single('file'), async (req, res) => {
         return;
       }
     } else {
-      // PDF or Image: pass directly to Gemini multimodal extraction
       const resolvedMime = isPdf
         ? 'application/pdf'
         : mimeType.startsWith('image/')
@@ -396,76 +545,24 @@ app.post('/api/extract-document', upload.single('file'), async (req, res) => {
             : ext === '.webp'
               ? 'image/webp'
               : 'image/jpeg';
-      contentParts.push({
-        inlineData: {
-          mimeType: resolvedMime,
-          data: req.file.buffer.toString('base64'),
-        },
-      });
+
+      // Use Gemini Files API for large PDFs/images (> 4 MB) so inlineData limits are never exceeded
+      if (req.file.size > 4 * 1024 * 1024) {
+        const fileUri = await uploadViaFilesApi(resolvedMime);
+        contentParts.push({ fileData: { mimeType: resolvedMime, fileUri } });
+      } else {
+        contentParts.push({
+          inlineData: {
+            mimeType: resolvedMime,
+            data: req.file.buffer.toString('base64'),
+          },
+        });
+      }
     }
 
-    const extractionPrompt = `Extract reusable interview knowledge chunks from the uploaded file "${originalName}" for a job candidate's searchable knowledge vault.
+    contentParts.push({ text: buildExtractionPrompt(originalName, sourceMaterial || undefined) });
 
-Split the document into 1 to 8 focused, self-contained chunks (for example: distinct projects, work experience roles, technical architecture specs, measurable achievements, STAR stories, or domain notes).
-For each chunk return:
-- title: concise, descriptive title (under 80 characters)
-- sourceType: "star_story" if it describes a specific project/behavioral accomplishment with context/actions/results, "interview" if it's from a past interview/transcript, otherwise "prep_note"
-- content: clean, factual, dense reference text preserving every concrete metric, technology name, and outcome verbatim (do not invent facts)
-- tags: 2 to 6 short topic tags
-
-${sourceMaterial ? `File Content:\n${sourceMaterial.slice(0, 55000)}` : 'Analyze the attached document/image thoroughly and extract all relevant facts, metrics, roles, skills, and project details.'}`;
-
-    contentParts.push({ text: extractionPrompt });
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: { parts: contentParts },
-      config: {
-        systemInstruction:
-          'You extract crisp, factual, well-structured knowledge chunks from candidate resumes, project specs, notes, and interview materials without fabricating details.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            chunks: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  sourceType: { type: Type.STRING },
-                  content: { type: Type.STRING },
-                  tags: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                },
-                required: ['title', 'sourceType', 'content', 'tags'],
-              },
-            },
-          },
-          required: ['chunks'],
-        },
-      },
-    });
-
-    const parsed = JSON.parse((response.text ?? '{"chunks":[]}').trim()) as {
-      chunks?: { title: string; sourceType: string; content: string; tags: string[] }[];
-    };
-
-    const normalizedChunks = (parsed.chunks ?? [])
-      .filter((c) => c && c.title?.trim() && c.content?.trim())
-      .map((c) => ({
-        title: c.title.trim(),
-        sourceType:
-          c.sourceType === 'star_story' || c.sourceType === 'interview'
-            ? c.sourceType
-            : 'prep_note',
-        content: c.content.trim(),
-        tags: Array.isArray(c.tags) ? c.tags.slice(0, 6) : [],
-      }));
-
+    const normalizedChunks = await runChunkExtraction(contentParts);
     if (normalizedChunks.length === 0) {
       res.status(422).json({ error: `Could not extract usable text content from ${originalName}.` });
       return;
@@ -475,10 +572,14 @@ ${sourceMaterial ? `File Content:\n${sourceMaterial.slice(0, 55000)}` : 'Analyze
   } catch (err) {
     const formatted = formatGeminiError(err);
     res.status(formatted.status).json({ error: formatted.message });
+  } finally {
+    if (uploadedGeminiFileName) {
+      ai.files.delete({ name: uploadedGeminiFileName }).catch(() => {});
+    }
   }
 });
 
-// 4. Real-time streaming candidate answer cue over SSE (gemini-4-hydrogen LOW latency)
+// 4. Real-time streaming candidate answer cue over SSE (text + optional live screen vision)
 app.post('/api/answer-stream', async (req, res) => {
   const {
     question,
@@ -487,6 +588,9 @@ app.post('/api/answer-stream', async (req, res) => {
     answerStyle,
     role,
     company,
+    screenImageBase64,
+    screenImageMimeType,
+    screenMode,
   } = req.body as {
     question?: string;
     recentTranscript?: string;
@@ -494,10 +598,17 @@ app.post('/api/answer-stream', async (req, res) => {
     answerStyle?: string;
     role?: string;
     company?: string;
+    screenImageBase64?: string;
+    screenImageMimeType?: string;
+    screenMode?: 'audio_fusion' | 'manual_snap' | 'auto_watch';
   };
 
-  if (!question || !question.trim()) {
-    res.status(400).json({ error: 'Question is required.' });
+  const hasScreenImage =
+    typeof screenImageBase64 === 'string' && screenImageBase64.trim().length > 100;
+  const cleanQuestion = typeof question === 'string' ? question.trim() : '';
+
+  if (!cleanQuestion && !hasScreenImage) {
+    res.status(400).json({ error: 'Question or screen snapshot is required.' });
     return;
   }
 
@@ -528,10 +639,28 @@ app.post('/api/answer-stream', async (req, res) => {
 **Key Architecture & Trade-offs:** 3 crisp bold-labeled bullets covering design choices, scaling, and trade-offs.
 **Concrete Proof:** 1 short bullet referencing past experience if available in context.
 **Wrap-Up:** 1 brief closing line.`
-        : `Format strictly for zero-effort live reading on a teleprompter (under 135 words total):
+        : `Format strictly for zero-effort live reading on a teleprompter (under 140 words unless writing a coding solution):
 **Say First:** 1 smooth, natural opening sentence the candidate can speak word-for-word right away.
 **Key Points:** 2–3 short, bold-anchored bullets with concrete facts, trade-offs, or metrics.
 **Wrap-Up:** 1 brief closing line tying back to the role.`;
+
+  const visionInstructions = hasScreenImage
+    ? screenMode === 'manual_snap' || screenMode === 'auto_watch'
+      ? `
+Screen Vision Mode (ACTIVE — Inspect the attached live screenshot carefully):
+- Identify the exact task, coding problem, bug/stack trace, SQL query, system design diagram, math equation, slide question, or multiple-choice prompt visible on the screen. Ignore any QuietCue window itself if visible.
+- If a coding problem or IDE bug is visible:
+  1. Start with **Say First:** giving the intuitive approach in 1 spoken sentence.
+  2. Give 2–3 concise bullets on edge cases, data structures, and exact Time & Space complexity.
+  3. Provide a clean, optimal, ready-to-type solution inside a fenced code block (matching the language shown in the editor, or Python/TypeScript if unspecified).
+- If a multiple-choice question, quiz, chart, or architecture diagram is visible: state the exact right answer or analysis immediately in **Say First:** followed by crisp supporting reasoning.
+- If no explicit question is visible, summarize what is happening on screen and give the smartest proactive talking points the candidate can say right now.`
+      : `
+Live Screen Context (ATTACHED):
+- An up-to-date screenshot of the candidate's screen is attached alongside the spoken interviewer question.
+- If the screen shows relevant code, a bug, a diagram, slides, a problem prompt, or data referenced by the interviewer (e.g. "this function", "this chart", "why is this failing"), ground your answer directly in the exact visual details you see on screen (and include a concise fenced code fix if debugging/coding).
+- If the screen only shows a video call grid or unrelated apps with no problem/content relevant to the spoken question, ignore the screen and answer the spoken question naturally without mentioning the screenshot.`
+    : '';
 
   const contextBlock =
     Array.isArray(contextChunks) && contextChunks.length > 0
@@ -548,20 +677,42 @@ app.post('/api/answer-stream', async (req, res) => {
 Rules:
 - Start IMMEDIATELY with **Say First:** so the candidate has their opening sentence in under a second.
 - Ground answers in the candidate's Retrieved Knowledge Vault whenever relevant, citing [Source 1], [Source 2] inline.
-- Never invent employers or fake metrics not in context. If answering a conceptual/technical question (e.g. "What is supervised learning?" or "Why YOLO?"), answer it directly, clearly, and thoroughly in first-person natural speech—never hedge or refuse.
+- Never invent employers or fake metrics not in context. If answering a conceptual/technical/coding question, answer it directly, clearly, and thoroughly in first-person natural speech—never hedge or refuse.
 - Keep wording crisp, conversational, and effortless to speak aloud.
-${styleGuide}`;
+${styleGuide}${visionInstructions}`;
 
-  const userPrompt = `Interviewer Question:
-"${question.trim()}"
+  const userPrompt = `${
+    cleanQuestion
+      ? `Interviewer Question / Prompt:\n"${cleanQuestion}"`
+      : 'Analyze what is currently visible on the attached screen and provide the exact real-time answer or solution the candidate needs right now.'
+  }
 
 ${recentTranscript ? `Recent Conversation Context:\n${recentTranscript.slice(-2200)}\n\n` : ''}Retrieved Knowledge Vault Context:
 ${contextBlock}`;
 
+  const resolvedMime =
+    screenImageMimeType === 'image/png' || screenImageMimeType === 'image/webp'
+      ? screenImageMimeType
+      : 'image/jpeg';
+
+  const contentsPayload = hasScreenImage
+    ? {
+        parts: [
+          {
+            inlineData: {
+              mimeType: resolvedMime,
+              data: screenImageBase64!.trim(),
+            },
+          },
+          { text: userPrompt },
+        ],
+      }
+    : userPrompt;
+
   const openAnswerStream = (model: string, level: ThinkingLevel) =>
     ai.models.generateContentStream({
       model,
-      contents: userPrompt,
+      contents: contentsPayload,
       config: {
         systemInstruction,
         thinkingConfig: { thinkingLevel: level },
@@ -569,13 +720,19 @@ ${contextBlock}`;
     });
 
   try {
+    // Use gemini-4-hydrogen primary for sharp multimodal screen/code vision; flash-lite primary for ultra-fast text-only
+    const primaryModel = hasScreenImage ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
+    const primaryLevel = hasScreenImage ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
+    const fallbackModel = hasScreenImage ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+    const fallbackLevel = hasScreenImage ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
+
     const stream = await withTransientRetry(
-      () => openAnswerStream('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL),
+      () => openAnswerStream(primaryModel, primaryLevel),
       2
     ).catch((err) => {
       if (isTransientError(err)) {
         return withTransientRetry(
-          () => openAnswerStream('gemini-4-hydrogen', ThinkingLevel.LOW),
+          () => openAnswerStream(fallbackModel, fallbackLevel),
           2
         );
       }
@@ -602,6 +759,116 @@ ${contextBlock}`;
     }
   }
 });
+
+// 4b. Auto-Watch Screen change detector: checks whether a changed screen shows a NEW question/problem/slide
+app.post('/api/screen-watch', async (req, res) => {
+  try {
+    const { screenImageBase64, screenImageMimeType, lastDetectedTopic } = req.body as {
+      screenImageBase64?: string;
+      screenImageMimeType?: string;
+      lastDetectedTopic?: string;
+    };
+
+    if (!screenImageBase64 || typeof screenImageBase64 !== 'string' || screenImageBase64.length < 100) {
+      res.status(400).json({ error: 'Valid screen image is required.' });
+      return;
+    }
+
+    const resolvedMime =
+      screenImageMimeType === 'image/png' || screenImageMimeType === 'image/webp'
+        ? screenImageMimeType
+        : 'image/jpeg';
+
+    const prompt = `Inspect this screenshot from a live interview or technical assessment.
+Determine if there is a clear, actionable interview question, coding problem (LeetCode/HackerRank/IDE challenge), debugging error/stack trace, SQL prompt, quiz/multiple-choice question, or technical slide/architecture diagram that needs an answer right now.
+
+STRICT RULES:
+- Return hasNewQuestion: false if the screen only shows video call faces, a chat sidebar, an empty desktop, QuietCue's own teleprompter UI, or minor scrolling of the SAME problem already answered.
+- ${lastDetectedTopic ? `Previously answered on-screen topic: "${lastDetectedTopic.slice(0, 220)}". Only set hasNewQuestion: true if this is a genuinely DIFFERENT question, new slide, new error, or new coding problem.` : 'Set hasNewQuestion: true only when a clear question, coding prompt, quiz, or technical slide is visible.'}
+- If hasNewQuestion is true, write a crisp, specific 1-sentence detectedQuestion capturing the exact problem title or question visible on screen.`;
+
+    const invoke = (model: string, level: ThinkingLevel) =>
+      ai.models.generateContent({
+        model,
+        contents: {
+          parts: [
+            { inlineData: { mimeType: resolvedMime, data: screenImageBase64.trim() } },
+            { text: prompt },
+          ],
+        },
+        config: {
+          systemInstruction:
+            'You are a precise screen-change classifier for live interviews. Avoid false positives on video call faces or unchanged content.',
+          thinkingConfig: { thinkingLevel: level },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              hasNewQuestion: { type: Type.BOOLEAN },
+              detectedQuestion: { type: Type.STRING },
+              category: { type: Type.STRING },
+              summary: { type: Type.STRING },
+            },
+            required: ['hasNewQuestion', 'detectedQuestion', 'category', 'summary'],
+          },
+        },
+      });
+
+    const response = await withTransientRetry(() => invoke('gemini-4-hydrogen', ThinkingLevel.LOW)).catch(
+      (err) => {
+        if (isTransientError(err)) {
+          return withTransientRetry(() => invoke('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL));
+        }
+        throw err;
+      }
+    );
+
+    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      hasNewQuestion?: boolean;
+      detectedQuestion?: string;
+      category?: string;
+      summary?: string;
+    };
+
+    res.json({
+      hasNewQuestion: Boolean(parsed.hasNewQuestion && parsed.detectedQuestion?.trim()),
+      detectedQuestion: (parsed.detectedQuestion ?? '').trim().slice(0, 280),
+      category: (parsed.category ?? 'none').trim(),
+      summary: (parsed.summary ?? '').trim().slice(0, 300),
+    });
+  } catch (err) {
+    const formatted = formatGeminiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// JSON 404 & Error Middleware for all /api/* routes (prevents Express/Multer from ever returning HTML <!doctype>)
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use(
+  '/api',
+  (
+    err: unknown,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({
+          error: 'File exceeds the 50 MB server limit. Please split or compress the file and try again.',
+        });
+        return;
+      }
+      res.status(400).json({ error: `Upload error: ${err.message}` });
+      return;
+    }
+    const message = err instanceof Error ? err.message : 'Unexpected server error.';
+    res.status(500).json({ error: message });
+  }
+);
 
 // Create HTTP server + scoped WebSocket server for Live Transcription
 const server = http.createServer(app);
@@ -724,28 +991,106 @@ wss.on('connection', async (clientWs: WebSocket, request: http.IncomingMessage) 
   }
 });
 
-async function startServer() {
-  if (IS_PROD) {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
-  } else {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  }
+export interface StartServerOptions {
+  port?: number;
+  host?: string;
+  distDir?: string;
+  isProd?: boolean;
+  allowPortFallback?: boolean;
+}
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`QuietCue server listening on http://0.0.0.0:${PORT}`);
+export interface RunningQuietCueServer {
+  server: http.Server;
+  port: number;
+  host: string;
+  close: () => Promise<void>;
+}
+
+let staticMounted = false;
+
+function listenOn(
+  httpServer: http.Server,
+  port: number,
+  host: string
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const onError = (err: NodeJS.ErrnoException) => {
+      httpServer.removeListener('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      httpServer.removeListener('error', onError);
+      const addr = httpServer.address();
+      const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+      resolve(boundPort);
+    };
+    httpServer.once('error', onError);
+    httpServer.once('listening', onListening);
+    httpServer.listen(port, host);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start QuietCue server:', err);
-  process.exit(1);
-});
+export async function startQuietCueServer(
+  options: StartServerOptions = {}
+): Promise<RunningQuietCueServer> {
+  // Refresh Gemini clients so any desktop .env loaded prior to startup is picked up
+  refreshGeminiClients();
+
+  const isProd = options.isProd ?? DEFAULT_IS_PROD;
+  const host = options.host ?? '0.0.0.0';
+  const preferredPort = options.port ?? DEFAULT_PORT;
+
+  if (!staticMounted) {
+    staticMounted = true;
+    if (isProd) {
+      const distPath = options.distDir ?? path.resolve(CURRENT_DIR, 'dist');
+      app.use(express.static(distPath));
+      app.get('/{*splat}', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    } else {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    }
+  }
+
+  let boundPort: number;
+  try {
+    boundPort = await listenOn(server, preferredPort, host);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EADDRINUSE' && options.allowPortFallback && preferredPort !== 0) {
+      boundPort = await listenOn(server, 0, host);
+    } else {
+      throw err;
+    }
+  }
+
+  console.log(`QuietCue server listening on http://${host}:${boundPort}`);
+
+  const close = async () => {
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  };
+
+  return { server, port: boundPort, host, close };
+}
+
+if (process.env.QUIETCUE_EMBEDDED !== '1') {
+  startQuietCueServer().catch((err) => {
+    console.error('Failed to start QuietCue server:', err);
+    process.exit(1);
+  });
+}

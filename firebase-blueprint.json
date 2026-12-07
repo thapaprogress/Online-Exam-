@@ -1,0 +1,253 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private candidate interview memory preferences and discreet-mode configuration owned exclusively by the authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "answerStyle": {
+          "type": "string",
+          "enum": ["concise_bullets", "star_framework", "technical_deep_dive"]
+        },
+        "defaultAudioMode": {
+          "type": "string",
+          "enum": ["mic_and_tab", "mic_only"]
+        },
+        "autoDetectQuestions": {
+          "type": "boolean"
+        },
+        "autoScrollSpeed": {
+          "type": "string",
+          "enum": ["off", "slow", "natural", "fast"]
+        },
+        "teleprompterLarge": {
+          "type": "boolean"
+        },
+        "cloakEnabled": {
+          "type": "boolean"
+        },
+        "cloakTabTitle": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "camouflageTitle": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "camouflageBody": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "glanceDimmed": {
+          "type": "boolean"
+        },
+        "targetRole": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "targetCompany": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "answerStyle",
+        "defaultAudioMode",
+        "autoDetectQuestions",
+        "autoScrollSpeed",
+        "teleprompterLarge",
+        "cloakEnabled",
+        "cloakTabTitle",
+        "camouflageTitle",
+        "camouflageBody",
+        "glanceDimmed",
+        "targetRole",
+        "targetCompany",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MemoryChunk": {
+      "title": "MemoryChunk",
+      "description": "Searchable interview memory record extracted from resumes, research PDFs, prep notes, STAR stories, or past interviews.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["interview", "star_story", "prep_note"]
+        },
+        "sessionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "sessionTitle": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12000
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 10 short topic tags"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "sourceType",
+        "title",
+        "content",
+        "tags",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InterviewSession": {
+      "title": "InterviewSession",
+      "description": "Structured interview transcript, summary, key insights, STAR stories, Q&A pairs, and follow-ups persisted in user memory.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "company": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "interviewStage": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["live", "upload"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ready"]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 6000
+        },
+        "transcript": {
+          "type": "array",
+          "description": "Bounded transcript entries (max 500)"
+        },
+        "keyInsights": {
+          "type": "array",
+          "description": "Bounded key insight entries (max 25)"
+        },
+        "starStories": {
+          "type": "array",
+          "description": "Bounded STAR stories (max 15)"
+        },
+        "qaPairs": {
+          "type": "array",
+          "description": "Bounded Q&A pairs (max 50)"
+        },
+        "followUpActions": {
+          "type": "array",
+          "description": "Bounded follow-up action items (max 20)"
+        },
+        "tags": {
+          "type": "array",
+          "description": "Bounded topic tags (max 15)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "company",
+        "role",
+        "interviewStage",
+        "durationSec",
+        "source",
+        "status",
+        "summary",
+        "transcript",
+        "keyInsights",
+        "starStories",
+        "qaPairs",
+        "followUpActions",
+        "tags",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user's private interview preferences and root ownership gate."
+    },
+    "/users/{userId}/memoryChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MemoryChunk" },
+      "description": "User's persistent searchable knowledge vault chunks extracted from documents, resumes, notes, and past interviews."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/InterviewSession" },
+      "description": "User's recorded and summarized interview sessions."
+    }
+  }
+}

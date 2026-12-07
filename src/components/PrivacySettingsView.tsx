@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   EyeOff,
+  FolderOpen,
   HardDrive,
   Monitor,
   PictureInPicture2,
@@ -13,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { UserPreferences } from '../types';
+import { getDesktopBridge } from '../services/screenVision';
 
 interface PrivacySettingsViewProps {
   preferences: UserPreferences;
@@ -162,8 +164,9 @@ export function PrivacySettingsView({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
+  const desktopBridge = getDesktopBridge();
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-  const runCommand = `QUIETCUE_URL="${originUrl}" npm start`;
+  const buildWinCommand = 'npm install && npm run build:win';
 
   const handleImportChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -198,7 +201,7 @@ export function PrivacySettingsView({
 
   const handleCopyCommand = async () => {
     try {
-      await navigator.clipboard.writeText(`npm install && ${runCommand}`);
+      await navigator.clipboard.writeText(buildWinCommand);
       setCopiedCmd(true);
       setTimeout(() => setCopiedCmd(false), 1800);
     } catch {
@@ -256,32 +259,50 @@ export function PrivacySettingsView({
               </p>
             </div>
 
-            {/* Native Electron Stealth Wrapper */}
+            {/* Native Self-Contained Windows .exe App (Installer + Portable) */}
             <div className="px-5 py-4 space-y-3.5 text-xs text-[#CBD5E1] leading-relaxed">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="space-y-1">
                   <p className="text-sm font-medium text-[#F8FAFC]">
-                    Option 2 — Native Desktop Stealth Wrapper (Invisible Even on Entire-Screen Share)
+                    Option 2 — Standalone Windows Desktop App (.exe Installer &amp; Portable · Zero Hosting)
                   </p>
                   <p className="text-[#94A3B8]">
-                    Uses Electron&apos;s <span className="font-mono text-[#CBD5E1]">setContentProtection(true)</span> (Windows <span className="font-mono text-[#CBD5E1]">WDA_EXCLUDEFROMCAPTURE</span> / macOS <span className="font-mono text-[#CBD5E1]">NSWindowSharingNone</span>), hides from Taskbar &amp; Dock, and captures Zoom desktop audio automatically via system loopback.
+                    Runs QuietCue&apos;s embedded local server directly on your Windows PC (<span className="font-mono text-[#CBD5E1]">127.0.0.1</span>) with Full Studio startup, one-click OS-invisible Stealth Overlay (<span className="font-mono text-[#CBD5E1]">WDA_EXCLUDEFROMCAPTURE</span>), silent full-screen vision, and desktop loopback audio.
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleDownloadDesktopFiles}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2563EB] transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Download Desktop Launcher
-                </button>
+                {desktopBridge?.openConfigFolder ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void desktopBridge.openConfigFolder?.();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2563EB] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Open Local Config Folder (.env)
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleDownloadDesktopFiles}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#3B82F6] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#2563EB] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download Remote Launcher
+                  </button>
+                )}
               </div>
 
               <div className="rounded-lg border border-white/[0.08] bg-[#0B0F17] p-3.5 flex flex-wrap items-center justify-between gap-3">
-                <code className="font-mono text-[11px] text-[#93C5FD] break-all">
-                  npm install &amp;&amp; {runCommand}
-                </code>
+                <div className="space-y-1 min-w-0">
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Build <span className="font-mono text-[#CBD5E1]">QuietCue-Setup.exe</span> &amp; <span className="font-mono text-[#CBD5E1]">QuietCue-Portable.exe</span> on Windows (or push to GitHub to run the included Windows Actions workflow):
+                  </p>
+                  <code className="font-mono text-[11px] text-[#93C5FD] break-all">
+                    {buildWinCommand}
+                  </code>
+                </div>
                 <button
                   type="button"
                   onClick={handleCopyCommand}
@@ -294,16 +315,17 @@ export function PrivacySettingsView({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 text-[11px] text-[#94A3B8]">
                 <div className="space-y-1">
-                  <p className="font-medium text-[#E2E8F0]">Global OS Shortcuts (inside Zoom)</p>
-                  <p><span className="font-mono text-[#CBD5E1]">Ctrl/⌘ + Shift + H</span> · Instant hide / show</p>
-                  <p><span className="font-mono text-[#CBD5E1]">Ctrl/⌘ + Shift + I</span> · Toggle click-through</p>
-                  <p><span className="font-mono text-[#CBD5E1]">Ctrl/⌘ + Shift + Arrows</span> · Move overlay</p>
+                  <p className="font-medium text-[#E2E8F0]">Global OS Shortcuts (work inside Zoom &amp; VS Code)</p>
+                  <p><span className="font-mono text-[#CBD5E1]">Ctrl + Shift + O</span> · Switch Full Studio ↔ Stealth Overlay</p>
+                  <p><span className="font-mono text-[#CBD5E1]">Ctrl + Shift + S</span> · Silent snap &amp; solve entire screen</p>
+                  <p><span className="font-mono text-[#CBD5E1]">Ctrl + Shift + H</span> · Instant hide / show</p>
+                  <p><span className="font-mono text-[#CBD5E1]">Ctrl + Shift + I</span> · Toggle click-through</p>
                 </div>
                 <div className="space-y-1">
-                  <p className="font-medium text-[#E2E8F0]">Required Zoom Setting</p>
+                  <p className="font-medium text-[#E2E8F0]">Local Setup &amp; Zoom Setting</p>
                   <p>
-                    Open <span className="text-[#E2E8F0]">Zoom Settings → Share Screen / Video → Advanced</span> and enable{' '}
-                    <span className="text-[#E2E8F0]">Advanced capture with window filtering</span> so Zoom honors OS content protection.
+                    Place <span className="font-mono text-[#CBD5E1]">GEMINI_API_KEY</span> in <span className="font-mono text-[#CBD5E1]">%APPDATA%\QuietCue\.env</span> (or next to the portable <span className="font-mono text-[#CBD5E1]">.exe</span>). In Zoom Settings → Share Screen, enable{' '}
+                    <span className="text-[#E2E8F0]">Advanced capture with window filtering</span>.
                   </p>
                 </div>
               </div>

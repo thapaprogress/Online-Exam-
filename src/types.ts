@@ -87,6 +87,8 @@ export interface LiveCueItem {
   citations: RetrievedChunk[];
   createdAt: number;
   isStreaming: boolean;
+  usedScreenVision?: boolean;
+  screenTrigger?: 'audio_fusion' | 'manual_snap' | 'auto_watch';
   error?: string;
 }
 

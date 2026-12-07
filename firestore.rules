@@ -1,0 +1,273 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global hardened primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function hasValidParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function isStringListBounded(listVal, maxLen) {
+      return listVal is list &&
+        listVal.size() <= maxLen &&
+        (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 160));
+    }
+
+    function isMapListBounded(listVal, maxLen) {
+      return listVal is list &&
+        listVal.size() <= maxLen &&
+        (listVal.size() == 0 || listVal[0] is map);
+    }
+
+    // Validation Blueprint 1: UserProfile (/users/{userId})
+    function isValidUserProfile(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.answerStyle is string &&
+        data.answerStyle in ['concise_bullets', 'star_framework', 'technical_deep_dive'] &&
+        data.defaultAudioMode is string &&
+        data.defaultAudioMode in ['mic_and_tab', 'mic_only'] &&
+        data.autoDetectQuestions is bool &&
+        data.autoScrollSpeed is string &&
+        data.autoScrollSpeed in ['off', 'slow', 'natural', 'fast'] &&
+        data.teleprompterLarge is bool &&
+        data.cloakEnabled is bool &&
+        data.cloakTabTitle is string &&
+        data.cloakTabTitle.size() <= 80 &&
+        data.camouflageTitle is string &&
+        data.camouflageTitle.size() <= 120 &&
+        data.camouflageBody is string &&
+        data.camouflageBody.size() <= 4000 &&
+        data.glanceDimmed is bool &&
+        data.targetRole is string &&
+        data.targetRole.size() <= 120 &&
+        data.targetCompany is string &&
+        data.targetCompany.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint 2: MemoryChunk (/users/{userId}/memoryChunks/{chunkId})
+    function isValidMemoryChunk(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.sourceType is string &&
+        data.sourceType in ['interview', 'star_story', 'prep_note'] &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 160 &&
+        data.content is string &&
+        data.content.size() >= 1 &&
+        data.content.size() <= 12000 &&
+        isStringListBounded(data.tags, 10) &&
+        (!('sessionId' in data) || (data.sessionId is string && data.sessionId.size() <= 128 && data.sessionId.matches('^[a-zA-Z0-9_\\-]*$'))) &&
+        (!('sessionTitle' in data) || (data.sessionTitle is string && data.sessionTitle.size() <= 160)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint 3: InterviewSession (/users/{userId}/sessions/{sessionId})
+    function isValidInterviewSession(data) {
+      return data.ownerId is string &&
+        data.ownerId == request.auth.uid &&
+        data.ownerId.size() >= 1 &&
+        data.ownerId.size() <= 128 &&
+        data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 160 &&
+        data.company is string &&
+        data.company.size() <= 120 &&
+        data.role is string &&
+        data.role.size() <= 120 &&
+        data.interviewStage is string &&
+        data.interviewStage.size() <= 120 &&
+        data.durationSec is number &&
+        data.durationSec >= 0 &&
+        data.durationSec <= 86400 &&
+        data.source is string &&
+        data.source in ['live', 'upload'] &&
+        data.status is string &&
+        data.status == 'ready' &&
+        data.summary is string &&
+        data.summary.size() <= 6000 &&
+        isMapListBounded(data.transcript, 500) &&
+        isMapListBounded(data.keyInsights, 25) &&
+        isMapListBounded(data.starStories, 15) &&
+        isMapListBounded(data.qaPairs, 50) &&
+        isStringListBounded(data.followUpActions, 20) &&
+        isStringListBounded(data.tags, 15) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Collection 1: /users/{userId}
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        incoming().keys().hasAll([
+          'ownerId', 'answerStyle', 'defaultAudioMode', 'autoDetectQuestions',
+          'autoScrollSpeed', 'teleprompterLarge', 'cloakEnabled', 'cloakTabTitle',
+          'camouflageTitle', 'camouflageBody', 'glanceDimmed', 'targetRole',
+          'targetCompany', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'ownerId', 'answerStyle', 'defaultAudioMode', 'autoDetectQuestions',
+          'autoScrollSpeed', 'teleprompterLarge', 'cloakEnabled', 'cloakTabTitle',
+          'camouflageTitle', 'camouflageBody', 'glanceDimmed', 'targetRole',
+          'targetCompany', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidUserProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'answerStyle', 'defaultAudioMode', 'autoDetectQuestions',
+          'autoScrollSpeed', 'teleprompterLarge', 'cloakEnabled', 'cloakTabTitle',
+          'camouflageTitle', 'camouflageBody', 'glanceDimmed', 'targetRole',
+          'targetCompany', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // Collection 2: /users/{userId}/memoryChunks/{chunkId}
+      match /memoryChunks/{chunkId} {
+        allow get: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(chunkId) &&
+          existing().ownerId == request.auth.uid;
+
+        allow list: if isVerifiedOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(chunkId) &&
+          incoming().keys().hasAll([
+            'ownerId', 'sourceType', 'title', 'content', 'tags', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'ownerId', 'sourceType', 'sessionId', 'sessionTitle',
+            'title', 'content', 'tags', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidMemoryChunk(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(chunkId) &&
+          isValidMemoryChunk(incoming()) &&
+          existing().ownerId == request.auth.uid &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'sourceType', 'title', 'content', 'tags', 'updatedAt'
+          ]) &&
+          hasValidParentUser(userId);
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(chunkId) &&
+          existing().ownerId == request.auth.uid &&
+          hasValidParentUser(userId);
+      }
+
+      // Collection 3: /users/{userId}/sessions/{sessionId}
+      match /sessions/{sessionId} {
+        allow get: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          existing().ownerId == request.auth.uid;
+
+        allow list: if isVerifiedOwner(userId) &&
+          resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          incoming().keys().hasAll([
+            'ownerId', 'title', 'company', 'role', 'interviewStage', 'durationSec',
+            'source', 'status', 'summary', 'transcript', 'keyInsights',
+            'starStories', 'qaPairs', 'followUpActions', 'tags', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'ownerId', 'title', 'company', 'role', 'interviewStage', 'durationSec',
+            'source', 'status', 'summary', 'transcript', 'keyInsights',
+            'starStories', 'qaPairs', 'followUpActions', 'tags', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidInterviewSession(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId);
+
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          isValidInterviewSession(incoming()) &&
+          existing().ownerId == request.auth.uid &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'company', 'role', 'interviewStage', 'summary',
+            'starStories', 'tags', 'updatedAt'
+          ]) &&
+          hasValidParentUser(userId);
+
+        allow delete: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          existing().ownerId == request.auth.uid &&
+          hasValidParentUser(userId);
+      }
+    }
+  }
+}

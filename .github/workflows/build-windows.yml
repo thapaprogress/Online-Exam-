@@ -1,0 +1,43 @@
+name: Build QuietCue Windows (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install root dependencies
+        run: npm install
+
+      - name: Build Vite frontend, embedded local server, and Windows icons
+        run: npm run build:desktop
+
+      - name: Install Electron desktop builder dependencies
+        run: npm --prefix desktop install
+
+      - name: Package Windows NSIS Installer (.exe) and Portable (.exe)
+        run: npm --prefix desktop run build:win
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Upload Windows .exe Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuietCue-Windows-Executables
+          path: |
+            release/QuietCue-Setup-*.exe
+            release/QuietCue-Portable-*.exe
+          if-no-files-found: error

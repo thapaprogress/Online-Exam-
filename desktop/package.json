@@ -1,12 +1,65 @@
 {
-  "name": "quietcue-stealth-desktop",
+  "name": "quietcue-desktop",
   "version": "1.0.0",
-  "description": "Screen-share-invisible always-on-top headless desktop wrapper for QuietCue",
+  "description": "QuietCue — Local Windows Desktop Interview Co-Pilot with OS-level Stealth Overlay & Vision AI",
+  "author": "QuietCue",
   "main": "main.cjs",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "build:win": "electron-builder --win --x64"
   },
-  "dependencies": {
-    "electron": "^35.0.0"
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.quietcue.desktop",
+    "productName": "QuietCue",
+    "directories": {
+      "output": "../release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "server-bundle.cjs",
+      "dist/**/*",
+      "build/icon.png",
+      "build/tray-icon.png",
+      "package.json"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "dist/**/*",
+      "build/**/*"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "QuietCue",
+      "artifactName": "QuietCue-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "QuietCue-Portable-${version}.exe"
+    }
   }
 }

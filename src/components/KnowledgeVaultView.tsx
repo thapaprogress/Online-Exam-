@@ -525,7 +525,7 @@ export function KnowledgeVaultView({
 
               <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.08]">
                 <span className="text-xs text-[#94A3B8]">
-                  Extracted chunks are stored locally in IndexedDB only
+                  Saved locally and synced to Cloud Memory when signed in
                 </span>
                 <div className="flex items-center gap-2.5 shrink-0">
                   <button
