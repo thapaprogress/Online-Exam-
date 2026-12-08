@@ -35,6 +35,7 @@ let isQuitting = false;
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
+  app.exit(0);
 }
 
 function parseEnvContent(content) {
@@ -86,8 +87,15 @@ function loadLocalEnvFiles() {
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
     candidatePaths.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, '.env'));
   }
-  candidatePaths.push(ensureUserEnvTemplate());
+  const userEnvPath = ensureUserEnvTemplate();
+  candidatePaths.push(userEnvPath);
   candidatePaths.push(path.join(__dirname, '..', '.env'));
+
+  if (!process.env.QUIETCUE_ENV_PATH) {
+    process.env.QUIETCUE_ENV_PATH = process.env.PORTABLE_EXECUTABLE_DIR
+      ? path.join(process.env.PORTABLE_EXECUTABLE_DIR, '.env')
+      : userEnvPath;
+  }
 
   for (const envPath of candidatePaths) {
     try {
@@ -116,8 +124,12 @@ function reloadLocalEnvFiles() {
     try {
       if (!fs.existsSync(envPath)) continue;
       const parsed = parseEnvContent(fs.readFileSync(envPath, 'utf8'));
-      if (parsed.GEMINI_API_KEY) {
-        process.env.GEMINI_API_KEY = parsed.GEMINI_API_KEY;
+      if (Object.prototype.hasOwnProperty.call(parsed, 'GEMINI_API_KEY')) {
+        if (parsed.GEMINI_API_KEY) {
+          process.env.GEMINI_API_KEY = parsed.GEMINI_API_KEY;
+        } else {
+          delete process.env.GEMINI_API_KEY;
+        }
         break;
       }
     } catch {
@@ -380,16 +392,48 @@ function createMainWindow(baseUrl) {
     },
   });
 
-  // Auto-grant microphone + silent system loopback audio (Zoom / Teams / Meet desktop calls)
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-    if (permission === 'media' || permission === 'display-capture' || permission === 'audioCapture') {
+  function isTrustedAppWebContents(wc) {
+    if (!wc || !activeServerUrl) return false;
+    try {
+      return new URL(wc.getURL()).origin === new URL(activeServerUrl).origin;
+    } catch {
+      return false;
+    }
+  }
+
+  function isAllowedOAuthPopupUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase();
+      return (
+        host === 'accounts.google.com' ||
+        host.endsWith('.firebaseapp.com') ||
+        host === 'googleapis.com' ||
+        host.endsWith('.googleapis.com')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  // Auto-grant microphone + silent system loopback audio only for our local QuietCue origin
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    if (
+      isTrustedAppWebContents(webContents) &&
+      (permission === 'media' || permission === 'display-capture' || permission === 'audioCapture')
+    ) {
       callback(true);
       return;
     }
     callback(false);
   });
 
-  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+  session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
+    if (!isTrustedAppWebContents(request.frame?.top || mainWin?.webContents)) {
+      callback({});
+      return;
+    }
     try {
       const sources = await desktopCapturer.getSources({ types: ['screen'] });
       if (sources.length > 0) {
@@ -404,11 +448,7 @@ function createMainWindow(baseUrl) {
 
   // Allow Firebase Google Sign-In OAuth popups to open cleanly in Electron
   mainWin.webContents.setWindowOpenHandler(({ url }) => {
-    if (
-      url.startsWith('https://accounts.google.com') ||
-      url.includes('firebaseapp.com/__/auth') ||
-      url.includes('googleapis.com')
-    ) {
+    if (isAllowedOAuthPopupUrl(url)) {
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -419,7 +459,9 @@ function createMainWindow(baseUrl) {
         },
       };
     }
-    shell.openExternal(url).catch(() => {});
+    if (/^https?:\/\//i.test(url)) {
+      shell.openExternal(url).catch(() => {});
+    }
     return { action: 'deny' };
   });
 

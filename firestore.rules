@@ -40,13 +40,21 @@ service cloud.firestore {
     function isStringListBounded(listVal, maxLen) {
       return listVal is list &&
         listVal.size() <= maxLen &&
-        (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 160));
+        (listVal.size() == 0 || (
+          listVal[0] is string && listVal[0].size() <= 160 &&
+          listVal[listVal.size() - 1] is string && listVal[listVal.size() - 1].size() <= 160 &&
+          (listVal.size() < 2 || (listVal[1] is string && listVal[1].size() <= 160))
+        ));
     }
 
     function isMapListBounded(listVal, maxLen) {
       return listVal is list &&
         listVal.size() <= maxLen &&
-        (listVal.size() == 0 || listVal[0] is map);
+        (listVal.size() == 0 || (
+          listVal[0] is map &&
+          listVal[listVal.size() - 1] is map &&
+          (listVal.size() < 2 || listVal[1] is map)
+        ));
     }
 
     // Validation Blueprint 1: UserProfile (/users/{userId})

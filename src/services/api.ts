@@ -240,6 +240,33 @@ export async function inspectScreenChange(params: {
   return parseJsonSafe<ScreenWatchInspection>(response);
 }
 
+export interface GeminiConfigStatus {
+  configured: boolean;
+  maskedKey: string | null;
+  envPath: string | null;
+}
+
+export async function getGeminiConfig(): Promise<GeminiConfigStatus> {
+  const response = await fetch('/api/config/gemini');
+  return parseJsonSafe<GeminiConfigStatus>(response);
+}
+
+export async function saveGeminiApiKey(apiKey: string, verify = true): Promise<GeminiConfigStatus & { ok: boolean }> {
+  const response = await fetch('/api/config/gemini', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ apiKey, verify }),
+  });
+  return parseJsonSafe<GeminiConfigStatus & { ok: boolean }>(response);
+}
+
+export async function clearGeminiApiKey(): Promise<GeminiConfigStatus & { ok: boolean }> {
+  const response = await fetch('/api/config/gemini', {
+    method: 'DELETE',
+  });
+  return parseJsonSafe<GeminiConfigStatus & { ok: boolean }>(response);
+}
+
 export async function streamAnswerCue(params: {
   question: string;
   recentTranscript: string;

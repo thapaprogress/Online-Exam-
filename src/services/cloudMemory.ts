@@ -428,10 +428,29 @@ export async function wipeCloudUserMemory(
 ): Promise<void> {
   const basePath = `users/${uid}`;
   try {
-    const allRefs = [
-      ...sessionIds.map((id) => doc(db, 'users', uid, 'sessions', sanitizeId(id))),
-      ...chunkIds.map((id) => doc(db, 'users', uid, 'memoryChunks', sanitizeId(id))),
-    ];
+    const refMap = new Map<string, ReturnType<typeof doc>>();
+    for (const id of sessionIds) {
+      const sanitized = sanitizeId(id);
+      refMap.set(`sessions/${sanitized}`, doc(db, 'users', uid, 'sessions', sanitized));
+    }
+    for (const id of chunkIds) {
+      const sanitized = sanitizeId(id);
+      refMap.set(`memoryChunks/${sanitized}`, doc(db, 'users', uid, 'memoryChunks', sanitized));
+    }
+
+    // Also query all cloud documents so items beyond initial pagination limits are wiped
+    const [sessionsSnap, chunksSnap] = await Promise.all([
+      getDocs(query(collection(db, 'users', uid, 'sessions'), where('ownerId', '==', uid))),
+      getDocs(query(collection(db, 'users', uid, 'memoryChunks'), where('ownerId', '==', uid))),
+    ]);
+    for (const d of sessionsSnap.docs) {
+      refMap.set(`sessions/${d.id}`, d.ref);
+    }
+    for (const d of chunksSnap.docs) {
+      refMap.set(`memoryChunks/${d.id}`, d.ref);
+    }
+
+    const allRefs = Array.from(refMap.values());
     for (let i = 0; i < allRefs.length; i += 350) {
       const batch = writeBatch(db);
       for (const ref of allRefs.slice(i, i + 350)) {

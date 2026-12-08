@@ -4,9 +4,12 @@ import {
   Check,
   Copy,
   Download,
+  Eye,
   EyeOff,
   FolderOpen,
   HardDrive,
+  KeyRound,
+  Loader2,
   Monitor,
   PictureInPicture2,
   Shield,
@@ -15,11 +18,18 @@ import {
 } from 'lucide-react';
 import type { UserPreferences } from '../types';
 import { getDesktopBridge } from '../services/screenVision';
+import {
+  clearGeminiApiKey,
+  saveGeminiApiKey,
+  type GeminiConfigStatus,
+} from '../services/api';
 
 interface PrivacySettingsViewProps {
   preferences: UserPreferences;
   sessionCount: number;
   chunkCount: number;
+  geminiConfig: GeminiConfigStatus | null;
+  onGeminiConfigChange: (next: GeminiConfigStatus) => void;
   onUpdatePreferences: (patch: Partial<UserPreferences>) => void;
   onTriggerCamouflage: () => void;
   onLaunchFloatingOverlay: () => void;
@@ -152,6 +162,8 @@ export function PrivacySettingsView({
   preferences,
   sessionCount,
   chunkCount,
+  geminiConfig,
+  onGeminiConfigChange,
   onUpdatePreferences,
   onTriggerCamouflage,
   onLaunchFloatingOverlay,
@@ -162,7 +174,60 @@ export function PrivacySettingsView({
   const [confirmWipe, setConfirmWipe] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [savingApiKey, setSavingApiKey] = useState(false);
+  const [apiKeyMsg, setApiKeyMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleSaveApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = apiKeyInput.trim();
+    if (!trimmed) {
+      setApiKeyMsg({ type: 'err', text: 'Please paste a valid Gemini API key.' });
+      return;
+    }
+    setSavingApiKey(true);
+    setApiKeyMsg(null);
+    try {
+      const res = await saveGeminiApiKey(trimmed, true);
+      onGeminiConfigChange({
+        configured: res.configured,
+        maskedKey: res.maskedKey,
+        envPath: res.envPath,
+      });
+      setApiKeyInput('');
+      setApiKeyMsg({ type: 'ok', text: `API key saved and active (${res.maskedKey}).` });
+    } catch (err) {
+      setApiKeyMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to verify and save API key.',
+      });
+    } finally {
+      setSavingApiKey(false);
+    }
+  };
+
+  const handleClearApiKey = async () => {
+    setSavingApiKey(true);
+    setApiKeyMsg(null);
+    try {
+      const res = await clearGeminiApiKey();
+      onGeminiConfigChange({
+        configured: res.configured,
+        maskedKey: res.maskedKey,
+        envPath: res.envPath,
+      });
+      setApiKeyMsg({ type: 'ok', text: 'Stored Gemini API key cleared.' });
+    } catch (err) {
+      setApiKeyMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to clear API key.',
+      });
+    } finally {
+      setSavingApiKey(false);
+    }
+  };
 
   const desktopBridge = getDesktopBridge();
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
@@ -221,6 +286,100 @@ export function PrivacySettingsView({
             Configure browser floating overlays, OS-level screen-share invisibility for Zoom, instant camouflage, and local IndexedDB storage.
           </p>
         </header>
+
+        {/* Section 0: Manual Gemini API Key Integration */}
+        <section className="rounded-xl border border-white/[0.08] bg-[#101622] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#34D399]" />
+                <h2 className="text-sm font-semibold text-[#F8FAFC]">
+                  Gemini API Key Integration
+                </h2>
+              </div>
+              <p className="text-xs text-[#94A3B8]">
+                Enter your Gemini API key below. It is saved locally on this machine and activates all AI features immediately without restarting.
+              </p>
+            </div>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                geminiConfig?.configured
+                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  geminiConfig?.configured ? 'bg-emerald-400' : 'bg-amber-400'
+                }`}
+              />
+              {geminiConfig?.configured
+                ? `Connected (${geminiConfig.maskedKey ?? 'Configured'})`
+                : 'Not Configured'}
+            </span>
+          </div>
+
+          <form onSubmit={handleSaveApiKey} className="flex flex-col sm:flex-row gap-2.5">
+            <div className="relative flex-1">
+              <input
+                type={showApiKey ? 'text' : 'password'}
+                value={apiKeyInput}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+                placeholder={
+                  geminiConfig?.configured
+                    ? `Current: ${geminiConfig.maskedKey} — paste a new key to replace`
+                    : 'Paste your Gemini API key (e.g. AIza... or AQ....)'
+                }
+                className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3.5 py-2 pr-10 text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#34D399]/60 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowApiKey((v) => !v)}
+                aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#E2E8F0]"
+              >
+                {showApiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+            <button
+              type="submit"
+              disabled={savingApiKey}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] disabled:opacity-50 px-4 py-2 text-xs font-semibold text-[#04120E] transition-colors whitespace-nowrap"
+            >
+              {savingApiKey ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+              Save &amp; Verify Key
+            </button>
+            {geminiConfig?.configured && (
+              <button
+                type="button"
+                disabled={savingApiKey}
+                onClick={handleClearApiKey}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-3 py-2 text-xs font-medium text-rose-300 transition-colors whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear
+              </button>
+            )}
+          </form>
+
+          {apiKeyMsg && (
+            <div
+              className={`text-xs rounded-md px-3 py-2 border ${
+                apiKeyMsg.type === 'ok'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}
+            >
+              {apiKeyMsg.text}
+            </div>
+          )}
+
+          {geminiConfig?.envPath && (
+            <p className="text-[11px] text-[#64748B] font-mono break-all">
+              Saved locally to: {geminiConfig.envPath}
+            </p>
+          )}
+        </section>
 
         {/* Section 1: Floating Overlay & OS-Level Desktop Stealth Wrapper */}
         <section className="space-y-4">

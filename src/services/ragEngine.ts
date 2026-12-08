@@ -86,40 +86,13 @@ export function detectInterviewQuestion(
     return true;
   }
 
-  // On an isolated Interviewer channel (tab audio), broader prompts like
-  // "So regarding Kubernetes scaling..." or "Let's discuss system reliability" should also trigger
-  if (dedicatedInterviewerChannel) {
-    const words = cleaned.split(/\s+/);
-    if (words.length >= 6) {
-      const implicitPrompts = [
-        'difference between',
-        'experience with',
-        'familiar with',
-        'approach to',
-        'thoughts on',
-        'let us discuss',
-        "let's discuss",
-        'let’s discuss',
-        'dive into',
-        'what about',
-        'how about',
-        'any experience',
-        'your background',
-        'your project',
-        'your role',
-        'trade-off',
-        'tradeoff',
-        'architecture',
-        'implement',
-        'optimize',
-        'debug',
-        'challenge',
-        'conflict',
-        'weakness',
-        'strength',
-      ];
-      return implicitPrompts.some((phrase) => lower.includes(phrase));
-    }
+  // Any clear 5+ word prompt on interviewer/solo-mic mode should trigger in real time
+  const words = cleaned.split(/\s+/);
+  if (dedicatedInterviewerChannel && words.length >= 5) {
+    return true;
+  }
+  if (words.length >= 5 && ['explain', 'describe', 'tell me', 'walk me', 'compare', 'design', 'implement', 'solve', 'difference'].some((w) => lower.includes(w))) {
+    return true;
   }
 
   return false;

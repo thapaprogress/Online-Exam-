@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -120,6 +121,30 @@ async function withTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Pro
 const app = express();
 app.use(express.json({ limit: '20mb' }));
 
+function isAllowedLocalOrigin(originHeader?: string): boolean {
+  if (!originHeader) return true;
+  if (originHeader === 'null' || originHeader.startsWith('file://')) return true;
+  try {
+    const parsed = new URL(originHeader);
+    return (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '::1' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
+app.use('/api', (req, res, next) => {
+  if (!isAllowedLocalOrigin(req.headers.origin)) {
+    res.status(403).json({ error: 'Cross-origin requests from external sites are not allowed.' });
+    return;
+  }
+  next();
+});
+
 // In-memory upload buffer only (zero server disk persistence)
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -133,6 +158,117 @@ app.get('/api/health', (_req, res) => {
     embedded: process.env.QUIETCUE_EMBEDDED === '1',
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
   });
+});
+
+function resolveEnvFilePath(): string {
+  if (process.env.QUIETCUE_ENV_PATH?.trim()) {
+    return process.env.QUIETCUE_ENV_PATH.trim();
+  }
+  return path.join(CURRENT_DIR, '.env');
+}
+
+function maskApiKey(key?: string | null): string | null {
+  const trimmed = key?.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= 10) return '••••••••';
+  return `${trimmed.slice(0, 5)}••••${trimmed.slice(-4)}`;
+}
+
+function persistGeminiKeyToEnv(apiKey: string): string {
+  const envPath = resolveEnvFilePath();
+  const dir = path.dirname(envPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const existing = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+  const sanitizedKey = apiKey.replace(/[\r\n]+/g, '').trim();
+  const line = sanitizedKey ? `GEMINI_API_KEY="${sanitizedKey.replace(/"/g, '\\"')}"` : 'GEMINI_API_KEY=';
+  const lines = existing ? existing.split(/\r?\n/) : [];
+  let updated = false;
+  const nextLines = lines.map((entry) => {
+    if (/^\s*GEMINI_API_KEY\s*=/.test(entry)) {
+      updated = true;
+      return line;
+    }
+    return entry;
+  });
+  if (!updated) {
+    if (nextLines.length > 0 && nextLines[nextLines.length - 1] !== '') {
+      nextLines.push('');
+    }
+    nextLines.push(line);
+  }
+  fs.writeFileSync(envPath, nextLines.join('\n'), 'utf8');
+  return envPath;
+}
+
+app.get('/api/config/gemini', (_req, res) => {
+  const current = process.env.GEMINI_API_KEY?.trim() || '';
+  res.json({
+    configured: Boolean(current),
+    maskedKey: maskApiKey(current),
+    envPath: path.basename(resolveEnvFilePath()),
+  });
+});
+
+app.post('/api/config/gemini', async (req, res) => {
+  try {
+    const rawKey =
+      typeof req.body?.apiKey === 'string'
+        ? req.body.apiKey.replace(/[\r\n]+/g, '').trim()
+        : '';
+    const verify = req.body?.verify !== false;
+    if (!rawKey) {
+      res.status(400).json({ error: 'Please enter a valid Gemini API key.' });
+      return;
+    }
+
+    if (verify) {
+      try {
+        const probe = new GoogleGenAI({ apiKey: rawKey });
+        const pager = await probe.models.list({ config: { pageSize: 1 } });
+        // Consume one item or page to ensure auth succeeds
+        if (!pager) {
+          throw new Error('Unable to reach Gemini API.');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('401') || msg.includes('403')) {
+          res.status(400).json({ error: 'Gemini rejected this API key. Please check the key and try again.' });
+          return;
+        }
+        // Network/offline errors still allow saving locally if user is offline
+      }
+    }
+
+    process.env.GEMINI_API_KEY = rawKey;
+    refreshGeminiClients();
+    const envPath = persistGeminiKeyToEnv(rawKey);
+    res.json({
+      ok: true,
+      configured: true,
+      maskedKey: maskApiKey(rawKey),
+      envPath: path.basename(envPath),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save API key.' });
+  }
+});
+
+app.delete('/api/config/gemini', (_req, res) => {
+  try {
+    delete process.env.GEMINI_API_KEY;
+    refreshGeminiClients();
+    const envPath = persistGeminiKeyToEnv('');
+    res.json({
+      ok: true,
+      configured: false,
+      maskedKey: null,
+      envPath: path.basename(envPath),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to clear API key.' });
+  }
 });
 
 // 1. Pre-recorded / uploaded audio transcription (gemini-3.5-transcribe)
@@ -154,7 +290,7 @@ app.post('/api/transcribe', upload.single('audio'), async (req, res) => {
     const base64Audio = req.file.buffer.toString('base64');
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.5-transcribe',
+      model: 'gemini-3.1-flash-lite',
       contents: {
         parts: [
           {
@@ -519,7 +655,7 @@ app.post('/api/extract-document', upload.single('file'), async (req, res) => {
           : { inlineData: { mimeType: normalizedMime, data: req.file.buffer.toString('base64') } };
 
       const transcribeResp = await ai.models.generateContent({
-        model: 'gemini-3.5-transcribe',
+        model: 'gemini-3.1-flash-lite',
         contents: {
           parts: [audioPart, { text: 'Transcribe this audio recording accurately verbatim.' }],
         },
@@ -709,30 +845,28 @@ ${contextBlock}`;
       }
     : userPrompt;
 
-  const openAnswerStream = (model: string, level: ThinkingLevel) =>
+  const openAnswerStream = (model: string, disableThinking: boolean) =>
     ai.models.generateContentStream({
       model,
       contents: contentsPayload,
       config: {
         systemInstruction,
-        thinkingConfig: { thinkingLevel: level },
+        thinkingConfig: disableThinking ? { thinkingBudget: 0 } : { thinkingLevel: ThinkingLevel.LOW },
       },
     });
 
   try {
-    // Use gemini-4-hydrogen primary for sharp multimodal screen/code vision; flash-lite primary for ultra-fast text-only
-    const primaryModel = hasScreenImage ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
-    const primaryLevel = hasScreenImage ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL;
-    const fallbackModel = hasScreenImage ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
-    const fallbackLevel = hasScreenImage ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
+    // Use gemini-3.1-flash-lite with thinkingBudget=0 primary for sub-second real-time TTFT
+    const primaryModel = 'gemini-3.1-flash-lite';
+    const fallbackModel = 'gemini-4-hydrogen';
 
     const stream = await withTransientRetry(
-      () => openAnswerStream(primaryModel, primaryLevel),
+      () => openAnswerStream(primaryModel, true),
       2
     ).catch((err) => {
       if (isTransientError(err)) {
         return withTransientRetry(
-          () => openAnswerStream(fallbackModel, fallbackLevel),
+          () => openAnswerStream(fallbackModel, false),
           2
         );
       }
@@ -787,7 +921,7 @@ STRICT RULES:
 - ${lastDetectedTopic ? `Previously answered on-screen topic: "${lastDetectedTopic.slice(0, 220)}". Only set hasNewQuestion: true if this is a genuinely DIFFERENT question, new slide, new error, or new coding problem.` : 'Set hasNewQuestion: true only when a clear question, coding prompt, quiz, or technical slide is visible.'}
 - If hasNewQuestion is true, write a crisp, specific 1-sentence detectedQuestion capturing the exact problem title or question visible on screen.`;
 
-    const invoke = (model: string, level: ThinkingLevel) =>
+    const invoke = (model: string, disableThinking: boolean) =>
       ai.models.generateContent({
         model,
         contents: {
@@ -799,7 +933,7 @@ STRICT RULES:
         config: {
           systemInstruction:
             'You are a precise screen-change classifier for live interviews. Avoid false positives on video call faces or unchanged content.',
-          thinkingConfig: { thinkingLevel: level },
+          thinkingConfig: disableThinking ? { thinkingBudget: 0 } : { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -814,10 +948,10 @@ STRICT RULES:
         },
       });
 
-    const response = await withTransientRetry(() => invoke('gemini-4-hydrogen', ThinkingLevel.LOW)).catch(
+    const response = await withTransientRetry(() => invoke('gemini-3.1-flash-lite', true)).catch(
       (err) => {
         if (isTransientError(err)) {
-          return withTransientRetry(() => invoke('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL));
+          return withTransientRetry(() => invoke('gemini-4-hydrogen', false));
         }
         throw err;
       }
@@ -874,14 +1008,25 @@ app.use(
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
 
+let prodModeActive = false;
+
 server.on('upgrade', (request, socket, head) => {
   const urlPath = (request.url ?? '').split('?')[0];
   if (urlPath === '/ws/transcribe') {
+    if (!isAllowedLocalOrigin(request.headers.origin)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit('connection', ws, request);
     });
+    return;
   }
-  // Ignore non-/ws/transcribe upgrade requests so Vite / other sockets remain unaffected
+  if (prodModeActive) {
+    socket.destroy();
+  }
+  // In dev mode, ignore non-/ws/transcribe upgrade requests so Vite HMR remains unaffected
 });
 
 wss.on('connection', async (clientWs: WebSocket, request: http.IncomingMessage) => {
@@ -974,7 +1119,6 @@ wss.on('connection', async (clientWs: WebSocket, request: http.IncomingMessage) 
     }
 
     liveSession = session;
-    sendSafe({ type: 'ready' });
 
     while (pendingAudioQueue.length > 0 && !closed) {
       const chunk = pendingAudioQueue.shift();
@@ -1037,7 +1181,8 @@ export async function startQuietCueServer(
   refreshGeminiClients();
 
   const isProd = options.isProd ?? DEFAULT_IS_PROD;
-  const host = options.host ?? '0.0.0.0';
+  prodModeActive = isProd;
+  const host = options.host ?? process.env.QUIETCUE_HOST ?? '127.0.0.1';
   const preferredPort = options.port ?? DEFAULT_PORT;
 
   if (!staticMounted) {
@@ -1045,7 +1190,7 @@ export async function startQuietCueServer(
     if (isProd) {
       const distPath = options.distDir ?? path.resolve(CURRENT_DIR, 'dist');
       app.use(express.static(distPath));
-      app.get('/{*splat}', (_req, res) => {
+      app.get('*', (_req, res) => {
         res.sendFile(path.join(distPath, 'index.html'));
       });
     } else {

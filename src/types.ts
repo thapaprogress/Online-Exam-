@@ -108,7 +108,7 @@ export interface UserPreferences {
   targetCompany: string;
 }
 
-export type ActiveNavTab = 'studio' | 'sessions' | 'vault' | 'privacy';
+export type ActiveNavTab = 'studio' | 'sessions' | 'vault' | 'privacy' | 'guide';
 
 export interface VaultExportBundle {
   version: 1;

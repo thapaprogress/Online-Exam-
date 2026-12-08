@@ -1,4 +1,5 @@
-import { FileText } from 'lucide-react';
+import { useEffect } from 'react';
+import { ArrowLeft, FileText } from 'lucide-react';
 
 interface CamouflageOverlayProps {
   title: string;
@@ -18,10 +19,21 @@ export function CamouflageOverlay({
   const wordCount = body.trim() ? body.trim().split(/\s+/).length : 0;
   const lineCount = body ? body.split(/\r?\n/).length : 0;
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onExit();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onExit]);
+
   return (
     <div className="fixed inset-0 z-[100] flex flex-col bg-[#0F1115] text-[#D1D5DB]">
-      {/* Neutral plain document top bar — zero AI branding or call indicators */}
-      <header className="flex items-center justify-between border-b border-white/[0.06] bg-[#14171D] px-6 py-3">
+      {/* Neutral plain document top bar — padded pr-40 so Electron window buttons never cover Return */}
+      <header className="flex items-center justify-between border-b border-white/[0.06] bg-[#14171D] pl-6 pr-40 py-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <FileText className="h-4 w-4 text-[#6B7280] shrink-0" />
           <span className="text-xs text-[#9CA3AF] truncate">
@@ -29,17 +41,21 @@ export function CamouflageOverlay({
           </span>
         </div>
 
-        <div className="flex items-center gap-4 text-xs text-[#6B7280] font-mono tabular-nums shrink-0">
+        <div
+          style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+          className="flex items-center gap-4 text-xs text-[#6B7280] font-mono tabular-nums shrink-0"
+        >
           <span>
             {lineCount} lines · {wordCount} words
           </span>
           <button
             type="button"
             onClick={onExit}
-            title="Restore workspace (Ctrl/Cmd + Shift + H or Esc twice)"
-            className="text-[#6B7280] hover:text-[#D1D5DB] transition-colors whitespace-nowrap"
+            title="Restore workspace (Esc or Ctrl+Shift+H)"
+            className="inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-[#1B2029] px-2.5 py-1 text-xs font-sans font-medium text-[#CBD5E1] hover:bg-[#252C38] hover:text-white transition-colors whitespace-nowrap"
           >
-            Done
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Return (Esc)
           </button>
         </div>
       </header>

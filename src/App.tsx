@@ -5,8 +5,10 @@ import {
   BookOpen,
   Check,
   Cloud,
+  Compass,
   EyeOff,
   FolderClock,
+  KeyRound,
   LogIn,
   LogOut,
   Mic,
@@ -48,9 +50,12 @@ import {
   analyzeInterviewTranscript,
   embedTexts,
   extractDocumentToChunks,
+  getGeminiConfig,
   inspectScreenChange,
+  saveGeminiApiKey,
   streamAnswerCue,
   transcribeAudioFile,
+  type GeminiConfigStatus,
 } from './services/api';
 import {
   getDesktopBridge,
@@ -79,6 +84,7 @@ import { LiveStudio } from './components/LiveStudio';
 import { SessionsView } from './components/SessionsView';
 import { KnowledgeVaultView } from './components/KnowledgeVaultView';
 import { PrivacySettingsView } from './components/PrivacySettingsView';
+import { HowItWorksView } from './components/HowItWorksView';
 import { CamouflageOverlay } from './components/CamouflageOverlay';
 import { HeadlessOverlayContent } from './components/HeadlessOverlayContent';
 import { useDocumentPiP } from './hooks/useDocumentPiP';
@@ -268,6 +274,55 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  const [geminiConfig, setGeminiConfig] = useState<GeminiConfigStatus | null>(null);
+  const [apiKeyModalOpen, setApiKeyModalOpen] = useState(false);
+  const [quickKeyInput, setQuickKeyInput] = useState('');
+  const [quickKeySaving, setQuickKeySaving] = useState(false);
+  const [quickKeyError, setQuickKeyError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getGeminiConfig()
+      .then((cfg) => {
+        if (!active) return;
+        setGeminiConfig(cfg);
+        if (!cfg.configured) {
+          setApiKeyModalOpen(true);
+        }
+      })
+      .catch(() => {
+        // Non-blocking if health check fails transiently
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleQuickSaveApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickKeyInput.trim();
+    if (!trimmed) {
+      setQuickKeyError('Please paste a valid Gemini API key.');
+      return;
+    }
+    setQuickKeySaving(true);
+    setQuickKeyError(null);
+    try {
+      const res = await saveGeminiApiKey(trimmed, true);
+      setGeminiConfig({
+        configured: res.configured,
+        maskedKey: res.maskedKey,
+        envPath: res.envPath,
+      });
+      setQuickKeyInput('');
+      setApiKeyModalOpen(false);
+    } catch (err) {
+      setQuickKeyError(err instanceof Error ? err.message : 'Failed to save API key.');
+    } finally {
+      setQuickKeySaving(false);
+    }
+  };
 
   const pip = useDocumentPiP(
     preferences.cloakEnabled || camouflageActive
@@ -919,7 +974,7 @@ export default function App() {
       // Avoid double-firing on the same utterance between interim debounce, VAD silence, and final commit
       if (
         !forceManualQuestion &&
-        now - lastAutoTimeRef.current < 8000 &&
+        now - lastAutoTimeRef.current < 3500 &&
         (normalizedKey === prevKey ||
           (prevKey.length > 14 && normalizedKey.includes(prevKey)) ||
           (normalizedKey.length > 14 && prevKey.includes(normalizedKey)))
@@ -1044,25 +1099,29 @@ export default function App() {
           };
 
           if (msg.type === 'interim' && typeof msg.text === 'string') {
-            if (isCandidateOnly) {
-              // Candidate mic speech never hijacks the interviewer interim prompt or triggers false answers
+            if (isCandidateOnly && interviewerSpeakingRef.current) {
+              // When system/tab audio is actively speaking, don't let candidate mic overwrite it
               return;
             }
             const interim = msg.text.trim();
             setInterimText(interim);
 
-            // Real-time pause debounce: 750ms after interviewer pauses on a question, stream answer immediately
+            // Real-time pause debounce: 450ms after speaker pauses on a question, stream answer immediately
             if (interimDebounceRef.current) {
               window.clearTimeout(interimDebounceRef.current);
             }
-            if (interim.length >= 14) {
+            if (interim.length >= 10) {
               interimDebounceRef.current = window.setTimeout(() => {
-                maybeAutoAnswer(interim, false, isDedicatedInterviewer);
-              }, 750);
+                maybeAutoAnswer(interim, false, true);
+              }, 450);
             }
           } else if (msg.type === 'final' && typeof msg.text === 'string') {
             if (isCandidateOnly) {
               appendTranscriptLine('Candidate', msg.text, false, false);
+              if (!interviewerSpeakingRef.current) {
+                setInterimText('');
+                maybeAutoAnswer(msg.text, false, true);
+              }
               return;
             }
             if (interimDebounceRef.current) {
@@ -1070,7 +1129,7 @@ export default function App() {
               interimDebounceRef.current = null;
             }
             setInterimText('');
-            appendTranscriptLine('Interviewer', msg.text, false, isDedicatedInterviewer);
+            appendTranscriptLine('Interviewer', msg.text, false, true);
           } else if (msg.type === 'error' && msg.message) {
             setLiveWarning(
               `${msg.message} Local audio recording will still transcribe when you finish.`
@@ -1678,15 +1737,23 @@ export default function App() {
 
       await saveChunk(record);
       const uid = authUserRef.current?.uid;
+      let cloudSyncError = false;
       if (uid) {
-        await saveCloudMemoryChunk(uid, record, Boolean(existing)).catch(() => {});
+        await saveCloudMemoryChunk(uid, record, Boolean(existing)).catch((err) => {
+          console.error('Cloud memory save failed:', err);
+          cloudSyncError = true;
+        });
       }
       setChunks((prev) =>
         existing
           ? prev.map((c) => (c.id === record.id ? record : c))
           : [record, ...prev]
       );
-      showToast(existing ? 'Memory entry updated and synced.' : 'Memory entry saved and embedded.');
+      if (cloudSyncError) {
+        showToast('Saved locally, but cloud sync failed. Check connection.');
+      } else {
+        showToast(existing ? 'Memory entry updated and synced.' : 'Memory entry saved and embedded.');
+      }
     },
     [showToast]
   );
@@ -1695,11 +1762,19 @@ export default function App() {
     async (chunkId: string) => {
       await deleteChunk(chunkId);
       const uid = authUserRef.current?.uid;
+      let cloudDeleteError = false;
       if (uid) {
-        await deleteCloudMemoryChunk(uid, chunkId).catch(() => {});
+        await deleteCloudMemoryChunk(uid, chunkId).catch((err) => {
+          console.error('Cloud memory delete failed:', err);
+          cloudDeleteError = true;
+        });
       }
       setChunks((prev) => prev.filter((c) => c.id !== chunkId));
-      showToast('Entry removed from memory vault.');
+      showToast(
+        cloudDeleteError
+          ? 'Removed locally, but cloud delete failed. Check connection.'
+          : 'Entry removed from memory vault.'
+      );
     },
     [showToast]
   );
@@ -1747,12 +1822,16 @@ export default function App() {
 
   const handleWipeVault = useCallback(async () => {
     const uid = authUserRef.current?.uid;
+    let cloudWipeError = false;
     if (uid) {
       await wipeCloudUserMemory(
         uid,
         sessions.map((s) => s.id),
         chunksRef.current.map((c) => c.id)
-      ).catch(() => {});
+      ).catch((err) => {
+        console.error('Cloud memory wipe failed:', err);
+        cloudWipeError = true;
+      });
     }
     await wipeAllVaultData();
     setSessions([]);
@@ -1761,7 +1840,11 @@ export default function App() {
     setSelectedSessionId(null);
     setCues([]);
     setLiveTranscript([]);
-    showToast('All stored memory data permanently erased.');
+    showToast(
+      cloudWipeError
+        ? 'Local memory erased, but cloud wipe failed. Retry when online.'
+        : 'All stored memory data permanently erased.'
+    );
   }, [sessions, showToast]);
 
   const breadcrumbLabel = (() => {
@@ -1771,6 +1854,7 @@ export default function App() {
       return activeSess ? `Sessions / ${activeSess.title}` : 'Sessions';
     }
     if (activeTab === 'vault') return 'Knowledge Vault';
+    if (activeTab === 'guide') return 'How It Works';
     return 'Privacy & Discreet';
   })();
 
@@ -1802,6 +1886,11 @@ export default function App() {
       id: 'privacy',
       label: 'Privacy & Discreet',
       icon: Shield,
+    },
+    {
+      id: 'guide',
+      label: 'How It Works',
+      icon: Compass,
     },
   ];
 
@@ -2064,6 +2153,23 @@ export default function App() {
           >
             <button
               type="button"
+              onClick={() => setApiKeyModalOpen(true)}
+              title={
+                geminiConfig?.configured
+                  ? `Gemini API Key active (${geminiConfig.maskedKey ?? 'Configured'})`
+                  : 'Configure Gemini API Key'
+              }
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                geminiConfig?.configured
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+              }`}
+            >
+              <KeyRound className="h-3 w-3" />
+              <span>{geminiConfig?.configured ? 'API Key Ready' : 'Add API Key'}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setCamouflageActive(true)}
               title="Instant camouflage (Ctrl/Cmd + Shift + H or Esc twice)"
               className="flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#111827] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:text-white hover:border-white/[0.2] transition-colors whitespace-nowrap shrink-0"
@@ -2195,11 +2301,22 @@ export default function App() {
                 setActiveTab('sessions');
               }}
             />
+          ) : activeTab === 'guide' ? (
+            <HowItWorksView
+              geminiConfigured={Boolean(geminiConfig?.configured)}
+              isElectronDesktop={isElectronDesktop}
+              chunkCount={chunks.length}
+              onOpenStudio={() => setActiveTab('studio')}
+              onOpenVault={() => setActiveTab('vault')}
+              onOpenPrivacy={() => setActiveTab('privacy')}
+            />
           ) : (
             <PrivacySettingsView
               preferences={preferences}
               sessionCount={sessions.length}
               chunkCount={chunks.length}
+              geminiConfig={geminiConfig}
+              onGeminiConfigChange={setGeminiConfig}
               onUpdatePreferences={updatePreferences}
               onTriggerCamouflage={() => setCamouflageActive(true)}
               onLaunchFloatingOverlay={handleToggleFloatingOverlay}
@@ -2232,6 +2349,75 @@ export default function App() {
           onBodyChange={(camouflageBody) => updatePreferences({ camouflageBody })}
           onExit={() => setCamouflageActive(false)}
         />
+      )}
+
+      {/* Manual Gemini API Key Setup Modal */}
+      {apiKeyModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-xl border border-white/10 bg-[#101622] p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
+                  <KeyRound className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-[#F8FAFC]">
+                    Gemini API Key Integration
+                  </h3>
+                  <p className="text-xs text-[#94A3B8]">
+                    {geminiConfig?.configured
+                      ? `Currently active: ${geminiConfig.maskedKey}`
+                      : 'Enter your Gemini API key to activate AI features.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setApiKeyModalOpen(false)}
+                aria-label="Close API key modal"
+                className="rounded-md p-1 text-[#64748B] hover:bg-white/5 hover:text-[#E2E8F0]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleQuickSaveApiKey} className="space-y-3">
+              <input
+                type="password"
+                autoFocus
+                value={quickKeyInput}
+                onChange={(e) => setQuickKeyInput(e.target.value)}
+                placeholder="Paste your Gemini API key (e.g. AIza... or AQ....)"
+                className="w-full rounded-lg border border-white/10 bg-[#0B0F17] px-3.5 py-2.5 text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-emerald-400/60 focus:outline-none"
+              />
+              {quickKeyError && (
+                <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                  {quickKeyError}
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApiKeyModalOpen(false);
+                    setActiveTab('privacy');
+                  }}
+                  className="rounded-lg border border-white/10 px-3 py-2 text-xs text-[#94A3B8] hover:bg-white/5 hover:text-[#E2E8F0]"
+                >
+                  Open Settings
+                </button>
+                <button
+                  type="submit"
+                  disabled={quickKeySaving}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] disabled:opacity-50 px-4 py-2 text-xs font-semibold text-[#04120E]"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  {quickKeySaving ? 'Verifying...' : 'Save & Activate'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Subtle Completion Toast */}
