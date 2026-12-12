@@ -27,8 +27,9 @@ QuietCue captures both your microphone and interviewer audio (Browser Tab audio 
 
 ## Key Features
 
-- **Dual-Stream Audio + Live Transcription (`/ws/transcribe`)**
-  - **Mic + Tab / System Loopback:** Capture both interviewer voice (Zoom/Meet/Teams system audio) and your own mic simultaneously into Gemini Live WebSocket transcription.
+- **Dual-Stream Audio + Strict Speaker Separation (`/ws/transcribe`)**
+  - **Mic + Tab / System Loopback:** Capture interviewer audio (`interviewer` channel) and your mic (`candidate` channel) simultaneously with strict role isolation, acoustic echo suppression, live **Me / Int** dual RMS meters, and **auto-reconnecting** Gemini Live WebSockets.
+  - **Mic-Only Smart Classification + 1-Click Toggle Re-Answer:** Distinguishes interviewer questions from candidate replies automatically; clicking any speaker badge toggles `Interviewer ↔ Candidate` and can immediately trigger an answer.
 - **Hybrid RAG Knowledge Vault (`IndexedDB` + optional Firebase Sync)**
   - Import resumes, project notes, PDFs (extracted client-side via `pdfjs-dist`), or audio recordings.
   - Indexed locally with Gemini embeddings + keyword matching so answers cite your real projects and metrics.
@@ -149,3 +150,4 @@ Online-Exam/
 ├── firestore.rules            # Strict owner-only verified Firestore security rules
 └── docs/screenshots/          # App UI screenshots
 ```
+

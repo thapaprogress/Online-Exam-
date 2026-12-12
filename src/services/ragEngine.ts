@@ -74,7 +74,7 @@ export function detectInterviewQuestion(
   dedicatedInterviewerChannel = false
 ): boolean {
   const cleaned = text.trim();
-  if (cleaned.length < 12) return false;
+  if (cleaned.length < 8) return false;
   if (cleaned.includes('?')) return true;
 
   const lower = cleaned.toLowerCase();
@@ -86,12 +86,44 @@ export function detectInterviewQuestion(
     return true;
   }
 
-  // Any clear 5+ word prompt on interviewer/solo-mic mode should trigger in real time
+  // Any clear 3+ word prompt on interviewer/solo-mic mode should trigger in real time
   const words = cleaned.split(/\s+/);
-  if (dedicatedInterviewerChannel && words.length >= 5) {
+  if (dedicatedInterviewerChannel && words.length >= 3) {
     return true;
   }
-  if (words.length >= 5 && ['explain', 'describe', 'tell me', 'walk me', 'compare', 'design', 'implement', 'solve', 'difference'].some((w) => lower.includes(w))) {
+  if (
+    words.length >= 4 &&
+    [
+      'explain',
+      'describe',
+      'tell me',
+      'tell us',
+      'walk me',
+      'walk through',
+      'talk to me',
+      'give me',
+      'compare',
+      'contrast',
+      'design',
+      'implement',
+      'solve',
+      'debug',
+      'write',
+      'summarize',
+      'difference',
+      'define',
+      'what',
+      "what's",
+      'how',
+      "how's",
+      'why',
+      "why's",
+      'which',
+      'when',
+      'where',
+      'who',
+    ].some((w) => lower.includes(w))
+  ) {
     return true;
   }
 
@@ -113,6 +145,10 @@ export function getRecentInterviewerUtterance(
     } else {
       break;
     }
+  }
+
+  if (recent.length === 0 && entries.length > 0 && interimText.trim().length <= 4) {
+    recent.push(entries[entries.length - 1].text.trim());
   }
 
   if (interimText.trim().length > 4) {

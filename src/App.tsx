@@ -166,6 +166,7 @@ export default function App() {
   const [hasTabAudio, setHasTabAudio] = useState(false);
   const [tabAudioStatus, setTabAudioStatus] = useState<TabAudioStatus>('mic_only');
   const [interviewerSpeaking, setInterviewerSpeaking] = useState(false);
+  const [audioLevels, setAudioLevels] = useState<{ mic: number; tab: number }>({ mic: 0, tab: 0 });
   const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
   const [sessionMeta, setSessionMeta] = useState({
     title: '',
@@ -203,6 +204,7 @@ export default function App() {
   const micWsRef = useRef<WebSocket | null>(null);
   const tabWsRef = useRef<WebSocket | null>(null);
   const hasTabAudioRef = useRef<boolean>(false);
+  const isRecordingRef = useRef<boolean>(false);
   const interviewerSpeakingRef = useRef<boolean>(false);
   const timerRef = useRef<number | null>(null);
   const interimDebounceRef = useRef<number | null>(null);
@@ -220,6 +222,7 @@ export default function App() {
   const isStreamingCueRef = useRef(false);
   const lastAutoQuestionRef = useRef<string>('');
   const lastAutoTimeRef = useRef<number>(0);
+  const lastInterviewerChannelAtRef = useRef<number>(0);
 
   // Screen Vision refs (kept outside React render loop for 0-jank frame grabbing & pixel-diff)
   const screenGrabberRef = useRef<ScreenFrameGrabber | null>(null);
@@ -237,6 +240,7 @@ export default function App() {
   preferencesRef.current = preferences;
   sessionMetaRef.current = sessionMeta;
   hasTabAudioRef.current = hasTabAudio;
+  isRecordingRef.current = isRecording;
   authUserRef.current = authUser;
   screenWatchActiveRef.current = screenWatchActive;
   autoWatchScreenRef.current = autoWatchScreen;
@@ -263,6 +267,37 @@ export default function App() {
           company: loadedPrefs.targetCompany || prev.company,
           role: loadedPrefs.targetRole || prev.role,
         }));
+
+        // Warm up AI client & auto-sync local PhD Knowledge Base docs if not yet in vault
+        void fetch('/api/warmup').catch(() => {});
+        void fetch('/api/local-kb')
+          .then((r) => (r.ok ? r.json() : null))
+          .then(
+            async (data: {
+              files?: { title: string; sourceType: KnowledgeSourceType; content: string }[];
+            } | null) => {
+              if (!active || !data?.files?.length) return;
+              const existingTitles = new Set(loadedChunks.map((c) => c.title));
+              const missing = data.files.filter((f) => !existingTitles.has(f.title));
+              if (missing.length === 0) return;
+
+              const now = Date.now();
+              const newChunks: KnowledgeChunk[] = missing.map((f, idx) => ({
+                id: createId(`kb${idx}`),
+                sourceType: f.sourceType,
+                title: f.title,
+                content: f.content,
+                tags: ['phd-defense', 'local-kb'],
+                embedding: [],
+                createdAt: now + idx,
+                updatedAt: now + idx,
+              }));
+              await Promise.all(newChunks.map((c) => saveChunk(c)));
+              if (!active) return;
+              setChunks((prev) => [...newChunks, ...prev]);
+            }
+          )
+          .catch(() => {});
       })
       .catch(() => {
         // IndexedDB fallback handled gracefully
@@ -1027,8 +1062,8 @@ export default function App() {
           )
         );
 
-        if (speaker !== 'Candidate' && mergedIsQuestion) {
-          maybeAutoAnswer(mergedText, false, dedicatedInterviewerChannel);
+        if (speaker !== 'Candidate' && (mergedIsQuestion || mergedText.split(/\s+/).length >= 4)) {
+          maybeAutoAnswer(mergedText, false, true);
         }
         return;
       }
@@ -1064,30 +1099,95 @@ export default function App() {
     [maybeAutoAnswer]
   );
 
-  const handleToggleSpeaker = useCallback((entryId: string) => {
-    setLiveTranscript((prev) =>
-      prev.map((entry) => {
-        if (entry.id !== entryId) return entry;
-        const nextSpeaker: SpeakerRole =
-          entry.speaker === 'Interviewer' ? 'Candidate' : 'Interviewer';
-        return {
-          ...entry,
-          speaker: nextSpeaker,
-          isQuestion: nextSpeaker !== 'Candidate' && detectInterviewQuestion(entry.text),
-        };
-      })
-    );
-  }, []);
+  const handleToggleSpeaker = useCallback(
+    (entryId: string) => {
+      let promotedQuestion = '';
+      setLiveTranscript((prev) =>
+        prev.map((entry) => {
+          if (entry.id !== entryId) return entry;
+          const nextSpeaker: SpeakerRole =
+            entry.speaker === 'Interviewer' ? 'Candidate' : 'Interviewer';
+          if (nextSpeaker === 'Interviewer') {
+            promotedQuestion = entry.text;
+          }
+          return {
+            ...entry,
+            speaker: nextSpeaker,
+            isQuestion: nextSpeaker !== 'Candidate' && detectInterviewQuestion(entry.text),
+          };
+        })
+      );
+      if (promotedQuestion.trim()) {
+        void askQuestion(promotedQuestion);
+      }
+    },
+    [askQuestion]
+  );
 
-  // Open a channel-scoped live transcription WebSocket ('interviewer' | 'candidate' | 'mixed')
+  // Suppress speaker-to-mic acoustic echo when Candidate mic picks up Interviewer speaker output
+  const isAcousticEchoOfInterviewer = useCallback(
+    (candidateText: string, entries: TranscriptEntry[]): boolean => {
+      const normCand = candidateText.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').trim();
+      if (normCand.length < 6) return false;
+      const now = Date.now();
+      const candWords = normCand.split(/\s+/).filter((w) => w.length > 2);
+
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (now - entry.createdAt > 7000) break;
+        if (entry.speaker !== 'Interviewer') continue;
+        const normInt = entry.text.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').trim();
+        if (!normInt) continue;
+        if (normInt.includes(normCand) || normCand.includes(normInt)) return true;
+        if (candWords.length >= 3) {
+          const intSet = new Set(normInt.split(/\s+/).filter((w) => w.length > 2));
+          const overlap = candWords.filter((w) => intSet.has(w)).length;
+          if (overlap / candWords.length >= 0.7) return true;
+        }
+      }
+      return false;
+    },
+    []
+  );
+
+  // Open a channel-scoped live transcription WebSocket ('interviewer' | 'candidate' | 'mixed') with auto-reconnect
   const openTranscriptionSocket = useCallback(
-    (channel: 'interviewer' | 'candidate' | 'mixed'): WebSocket => {
+    (channel: 'interviewer' | 'candidate' | 'mixed', attempt = 0): WebSocket => {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(
         `${protocol}//${window.location.host}/ws/transcribe?channel=${channel}`
       );
       const isDedicatedInterviewer = channel === 'interviewer';
       const isCandidateOnly = channel === 'candidate';
+      let reconnectScheduled = false;
+
+      const scheduleReconnect = () => {
+        if (reconnectScheduled) return;
+        const stillActiveSlot =
+          isRecordingRef.current &&
+          (channel === 'interviewer'
+            ? tabWsRef.current === ws && hasTabAudioRef.current
+            : micWsRef.current === ws);
+        if (!stillActiveSlot) return;
+
+        reconnectScheduled = true;
+        const delayMs = Math.min(5000, 600 * Math.pow(2, attempt));
+        window.setTimeout(() => {
+          const stillSameSlot =
+            isRecordingRef.current &&
+            (channel === 'interviewer'
+              ? tabWsRef.current === ws && hasTabAudioRef.current
+              : micWsRef.current === ws);
+          if (!stillSameSlot) return;
+
+          const replacement = openTranscriptionSocket(channel, Math.min(attempt + 1, 4));
+          if (channel === 'interviewer') {
+            tabWsRef.current = replacement;
+          } else {
+            micWsRef.current = replacement;
+          }
+        }, delayMs);
+      };
 
       ws.onmessage = (event) => {
         try {
@@ -1098,29 +1198,78 @@ export default function App() {
             channel?: string;
           };
 
+          if (msg.type === 'ready') {
+            setLiveWarning((prev) =>
+              prev && prev.includes('reconnecting') ? null : prev
+            );
+            return;
+          }
+
+          if (msg.type === 'closed') {
+            scheduleReconnect();
+            return;
+          }
+
           if (msg.type === 'interim' && typeof msg.text === 'string') {
-            if (isCandidateOnly && interviewerSpeakingRef.current) {
-              // When system/tab audio is actively speaking, don't let candidate mic overwrite it
+            const interim = msg.text.trim();
+            if (isDedicatedInterviewer && interim.length > 0) {
+              lastInterviewerChannelAtRef.current = Date.now();
+            }
+            // Role isolation: when remote interviewer loopback has been active recently,
+            // keep candidate mic isolated so candidate speech never overwrites interviewer questions.
+            // If loopback has been silent (>15s), allow explicit questions spoken into mic (solo tests / room speakers).
+            if (isCandidateOnly) {
+              const loopbackRecentlyActive =
+                interviewerSpeakingRef.current ||
+                Date.now() - lastInterviewerChannelAtRef.current <= 15000;
+              if (loopbackRecentlyActive) {
+                return;
+              }
+              setInterimText(interim);
+              if (interimDebounceRef.current) {
+                window.clearTimeout(interimDebounceRef.current);
+              }
+              if (interim.length >= 8 && detectInterviewQuestion(interim, false)) {
+                interimDebounceRef.current = window.setTimeout(() => {
+                  if (!isAcousticEchoOfInterviewer(interim, liveTranscriptRef.current)) {
+                    maybeAutoAnswer(interim, false, false);
+                  }
+                }, 500);
+              }
               return;
             }
-            const interim = msg.text.trim();
             setInterimText(interim);
 
-            // Real-time pause debounce: 450ms after speaker pauses on a question, stream answer immediately
+            // Real-time pause debounce: 400ms after interviewer pauses on a question, stream answer immediately
             if (interimDebounceRef.current) {
               window.clearTimeout(interimDebounceRef.current);
             }
-            if (interim.length >= 10) {
+            if (interim.length >= 8) {
               interimDebounceRef.current = window.setTimeout(() => {
-                maybeAutoAnswer(interim, false, true);
-              }, 450);
+                maybeAutoAnswer(interim, false, isDedicatedInterviewer);
+              }, 400);
             }
           } else if (msg.type === 'final' && typeof msg.text === 'string') {
+            if (isDedicatedInterviewer && msg.text.trim().length > 0) {
+              lastInterviewerChannelAtRef.current = Date.now();
+            }
             if (isCandidateOnly) {
-              appendTranscriptLine('Candidate', msg.text, false, false);
-              if (!interviewerSpeakingRef.current) {
-                setInterimText('');
-                maybeAutoAnswer(msg.text, false, true);
+              if (!isAcousticEchoOfInterviewer(msg.text, liveTranscriptRef.current)) {
+                const loopbackRecentlyActive =
+                  interviewerSpeakingRef.current ||
+                  Date.now() - lastInterviewerChannelAtRef.current <= 15000;
+                const isExplicitQuestion = detectInterviewQuestion(msg.text, false);
+
+                if (!loopbackRecentlyActive && isExplicitQuestion) {
+                  if (interimDebounceRef.current) {
+                    window.clearTimeout(interimDebounceRef.current);
+                    interimDebounceRef.current = null;
+                  }
+                  setInterimText('');
+                  appendTranscriptLine('Interviewer', msg.text, false, false);
+                } else {
+                  appendTranscriptLine('Candidate', msg.text, false, false);
+                }
               }
               return;
             }
@@ -1129,7 +1278,25 @@ export default function App() {
               interimDebounceRef.current = null;
             }
             setInterimText('');
-            appendTranscriptLine('Interviewer', msg.text, false, true);
+
+            if (isDedicatedInterviewer) {
+              appendTranscriptLine('Interviewer', msg.text, false, true);
+              return;
+            }
+
+            // Mixed (mic-only) mode: distinguish Interviewer questions/prompts vs Candidate replies
+            const isQuestionLike = detectInterviewQuestion(msg.text, false);
+            const entries = liveTranscriptRef.current;
+            const lastInterviewer = [...entries].reverse().find((e) => e.speaker === 'Interviewer');
+            const recentInterviewerWindow =
+              (lastInterviewer && Date.now() - lastInterviewer.createdAt <= 25000) ||
+              Date.now() - lastAutoTimeRef.current <= 25000;
+
+            if (!isQuestionLike && recentInterviewerWindow) {
+              appendTranscriptLine('Candidate', msg.text, false, false);
+            } else {
+              appendTranscriptLine('Interviewer', msg.text, false, false);
+            }
           } else if (msg.type === 'error' && msg.message) {
             setLiveWarning(
               `${msg.message} Local audio recording will still transcribe when you finish.`
@@ -1141,16 +1308,19 @@ export default function App() {
       };
 
       ws.onerror = () => {
-        if (!isCandidateOnly) {
-          setLiveWarning(
-            'Live transcription stream interrupted. Your local audio recording will still be transcribed when you end the session.'
-          );
+        if (!isCandidateOnly && isRecordingRef.current) {
+          setLiveWarning('Live transcription stream reconnecting...');
         }
+        scheduleReconnect();
+      };
+
+      ws.onclose = () => {
+        scheduleReconnect();
       };
 
       return ws;
     },
-    [appendTranscriptLine, maybeAutoAnswer]
+    [appendTranscriptLine, isAcousticEchoOfInterviewer, maybeAutoAnswer]
   );
 
   // Attach or retry browser tab audio live mid-session & upgrade to isolated dual-channel WS
@@ -1196,6 +1366,9 @@ export default function App() {
             tabWsRef.current.send(JSON.stringify({ type: 'audio', audio: base64Pcm }));
           }
         },
+        onAudioLevels: (levels) => {
+          setAudioLevels(levels);
+        },
         onInterviewerSpeechChange: (speaking) => {
           const wasSpeaking = interviewerSpeakingRef.current;
           interviewerSpeakingRef.current = speaking;
@@ -1204,7 +1377,7 @@ export default function App() {
           // VAD silence end-pointing: when interviewer stops talking (~900ms silence), immediately answer pending interim
           if (wasSpeaking && !speaking) {
             const pendingInterim = interimTextRef.current.trim();
-            if (pendingInterim.length >= 12) {
+            if (pendingInterim.length >= 8) {
               if (interimDebounceRef.current) {
                 window.clearTimeout(interimDebounceRef.current);
                 interimDebounceRef.current = null;
@@ -1259,6 +1432,8 @@ export default function App() {
       // Refresh audio input labels now that mic permission is granted
       listAudioInputDevices().then((devs) => setAudioDevices(devs)).catch(() => {});
 
+      lastInterviewerChannelAtRef.current = 0;
+
       // Open isolated dual-channel WS when tab audio is connected, or single mixed WS for Mic Only
       if (capture.hasTabAudio) {
         tabWsRef.current = openTranscriptionSocket('interviewer');
@@ -1271,6 +1446,7 @@ export default function App() {
       startedAtRef.current = Date.now();
       elapsedRef.current = 0;
       setElapsedSec(0);
+      isRecordingRef.current = true;
       setIsRecording(true);
       setIsConnecting(false);
 
@@ -1285,7 +1461,9 @@ export default function App() {
       tabWsRef.current?.close();
       tabWsRef.current = null;
       setIsConnecting(false);
-      setIsRecording(false);
+      isRecordingRef.current = false;
+    setIsRecording(false);
+    setAudioLevels({ mic: 0, tab: 0 });
       setInterviewerSpeaking(false);
       setLiveError(
         err instanceof Error
@@ -1411,7 +1589,9 @@ export default function App() {
       interimDebounceRef.current = null;
     }
 
+    isRecordingRef.current = false;
     setIsRecording(false);
+    setAudioLevels({ mic: 0, tab: 0 });
     setIsFinalizing(true);
     setInterviewerSpeaking(false);
     interviewerSpeakingRef.current = false;
@@ -1907,6 +2087,9 @@ export default function App() {
     interviewerSpeaking,
     interimText,
     hasLatestSpeech,
+    autoDetectQuestions: preferences.autoDetectQuestions,
+    onToggleAutoDetect: () =>
+      updatePreferences({ autoDetectQuestions: !preferences.autoDetectQuestions }),
     activeCue,
     answerStyle: preferences.answerStyle,
     onAnswerStyleChange: (style: AnswerStyle) => updatePreferences({ answerStyle: style }),
@@ -2209,6 +2392,7 @@ export default function App() {
               hasTabAudio={hasTabAudio}
               tabAudioStatus={tabAudioStatus}
               interviewerSpeaking={interviewerSpeaking}
+              audioLevels={audioLevels}
               audioDevices={audioDevices}
               selectedDeviceId={selectedDeviceId}
               onSelectDeviceId={setSelectedDeviceId}

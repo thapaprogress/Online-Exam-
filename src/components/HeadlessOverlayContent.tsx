@@ -49,6 +49,8 @@ interface HeadlessOverlayContentProps {
   interviewerSpeaking: boolean;
   interimText: string;
   hasLatestSpeech: boolean;
+  autoDetectQuestions: boolean;
+  onToggleAutoDetect: () => void;
   activeCue: LiveCueItem | null;
   answerStyle: AnswerStyle;
   onAnswerStyleChange: (style: AnswerStyle) => void;
@@ -83,6 +85,8 @@ export function HeadlessOverlayContent({
   interviewerSpeaking,
   interimText,
   hasLatestSpeech,
+  autoDetectQuestions,
+  onToggleAutoDetect,
   activeCue,
   answerStyle,
   onAnswerStyleChange,
@@ -351,6 +355,23 @@ export function HeadlessOverlayContent({
           >
             <Eye className="h-3 w-3" />
             {screenWatchActive ? (autoWatchScreen ? 'Auto-Eye' : 'Eye On') : 'Watch'}
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleAutoDetect}
+            title={
+              autoDetectQuestions
+                ? 'Auto-Answer is On — replies automatically to spoken questions'
+                : 'Auto-Answer is Off — click to enable automatic replies'
+            }
+            className={`flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+              autoDetectQuestions
+                ? 'border-[#16A34A]/45 bg-[#16A34A]/15 text-[#86EFAC]'
+                : 'border-[#D97706]/45 bg-[#D97706]/15 text-[#FCD34D]'
+            }`}
+          >
+            Auto: {autoDetectQuestions ? 'On' : 'Off'}
           </button>
 
           <button

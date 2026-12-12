@@ -69,7 +69,7 @@ function ensureUserEnvTemplate() {
   if (!fs.existsSync(envPath)) {
     const template = [
       '# QuietCue Local Windows Configuration',
-      '# Paste your Gemini API key below, save this file, and click "Reload Local Config" in the QuietCue System Tray (or restart QuietCue).',
+      '# Paste your Gemini API key below or configure it inside Privacy & Settings in the app',
       'GEMINI_API_KEY=',
       '',
     ].join('\n');
@@ -392,10 +392,23 @@ function createMainWindow(baseUrl) {
     },
   });
 
-  function isTrustedAppWebContents(wc) {
-    if (!wc || !activeServerUrl) return false;
+  function isTrustedAppOrigin(targetOrOrigin) {
+    if (!targetOrOrigin || !activeServerUrl) return false;
     try {
-      return new URL(wc.getURL()).origin === new URL(activeServerUrl).origin;
+      const expectedOrigin = new URL(activeServerUrl).origin;
+      if (typeof targetOrOrigin === 'string') {
+        return new URL(targetOrOrigin).origin === expectedOrigin;
+      }
+      const rawUrl =
+        typeof targetOrOrigin.getURL === 'function'
+          ? targetOrOrigin.getURL()
+          : typeof targetOrOrigin.url === 'string' && targetOrOrigin.url
+            ? targetOrOrigin.url
+            : typeof targetOrOrigin.origin === 'string'
+              ? targetOrOrigin.origin
+              : '';
+      if (!rawUrl) return false;
+      return new URL(rawUrl).origin === expectedOrigin;
     } catch {
       return false;
     }
@@ -420,7 +433,7 @@ function createMainWindow(baseUrl) {
   // Auto-grant microphone + silent system loopback audio only for our local QuietCue origin
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     if (
-      isTrustedAppWebContents(webContents) &&
+      isTrustedAppOrigin(webContents) &&
       (permission === 'media' || permission === 'display-capture' || permission === 'audioCapture')
     ) {
       callback(true);
@@ -430,8 +443,18 @@ function createMainWindow(baseUrl) {
   });
 
   session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
-    if (!isTrustedAppWebContents(request.frame?.top || mainWin?.webContents)) {
-      callback({});
+    const trusted =
+      isTrustedAppOrigin(request.frame?.top) ||
+      isTrustedAppOrigin(request.frame) ||
+      isTrustedAppOrigin(request.securityOrigin) ||
+      isTrustedAppOrigin(mainWin?.webContents);
+
+    if (!trusted) {
+      try {
+        callback({});
+      } catch {
+        // Ignore rejection when untrusted request is denied
+      }
       return;
     }
     try {
@@ -443,7 +466,11 @@ function createMainWindow(baseUrl) {
     } catch (err) {
       console.error('Loopback audio source error:', err);
     }
-    callback({});
+    try {
+      callback({});
+    } catch {
+      // Ignore rejection when no display source is available
+    }
   });
 
   // Allow Firebase Google Sign-In OAuth popups to open cleanly in Electron

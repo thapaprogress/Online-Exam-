@@ -63,6 +63,7 @@ interface LiveStudioProps {
   hasTabAudio: boolean;
   tabAudioStatus: TabAudioStatus;
   interviewerSpeaking: boolean;
+  audioLevels?: { mic: number; tab: number };
   audioDevices: AudioInputDeviceOption[];
   selectedDeviceId: string;
   onSelectDeviceId: (id: string) => void;
@@ -126,6 +127,7 @@ export function LiveStudio({
   hasTabAudio,
   tabAudioStatus,
   interviewerSpeaking,
+  audioLevels,
   audioDevices,
   selectedDeviceId,
   onSelectDeviceId,
@@ -614,6 +616,25 @@ export function LiveStudio({
           </div>
         )}
 
+        {/* Clear warning if recording while Auto-Answer is turned off */}
+        {isRecording && !autoDetectQuestions && (
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#D97706]/40 bg-[#D97706]/10 px-3 py-1.5 text-xs text-[#FCD34D]">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                Auto-Answer is Off — QuietCue is listening only and will not reply automatically.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleAutoDetect}
+              className="rounded border border-[#FCD34D]/45 bg-[#0B0F17]/70 px-2.5 py-0.5 text-xs font-semibold text-[#FEF08A] hover:bg-[#0B0F17] transition-colors whitespace-nowrap shrink-0"
+            >
+              Turn Auto-Answer On
+            </button>
+          </div>
+        )}
+
         {/* Actionable Audio Warnings & Errors */}
         {warningMessage && (
           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#D97706]/30 bg-[#D97706]/10 px-3 py-1.5 text-xs text-[#FCD34D]">
@@ -726,11 +747,56 @@ export function LiveStudio({
                         : 'Speech detected'
                       : 'Listening'}
                   </span>
+                  {audioLevels && (
+                    <span
+                      className="hidden sm:inline-flex items-center gap-2 ml-1 px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.06]"
+                      title="Live dual audio meters (Me vs Interviewer)"
+                    >
+                      <span className="inline-flex items-center gap-1 text-[10px] text-[#94A3B8]">
+                        Me
+                        <span className="w-8 h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                          <span
+                            className="block h-full bg-emerald-400 transition-all duration-75"
+                            style={{ width: `${Math.round((audioLevels.mic ?? 0) * 100)}%` }}
+                          />
+                        </span>
+                      </span>
+                      {hasTabAudio && (
+                        <span className="inline-flex items-center gap-1 text-[10px] text-[#94A3B8]">
+                          Int
+                          <span className="w-8 h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                            <span
+                              className="block h-full bg-[#60A5FA] transition-all duration-75"
+                              style={{ width: `${Math.round((audioLevels.tab ?? 0) * 100)}%` }}
+                            />
+                          </span>
+                        </span>
+                      )}
+                    </span>
+                  )}
                 </>
               )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onToggleAutoDetect}
+                title={
+                  autoDetectQuestions
+                    ? 'Auto-Answer is On — QuietCue automatically replies when a question is spoken'
+                    : 'Auto-Answer is Off — click to automatically reply to spoken questions'
+                }
+                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-0.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  autoDetectQuestions
+                    ? 'border-[#16A34A]/45 bg-[#16A34A]/15 text-[#86EFAC]'
+                    : 'border-[#D97706]/45 bg-[#D97706]/15 text-[#FCD34D] hover:bg-[#D97706]/25'
+                }`}
+              >
+                <Zap className="h-3 w-3" />
+                Auto-Answer: {autoDetectQuestions ? 'On' : 'Off'}
+              </button>
+
               <div
                 className="flex items-center gap-0.5 rounded-lg bg-[#111827] p-0.5 border border-white/[0.08]"
                 role="group"

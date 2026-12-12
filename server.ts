@@ -22,6 +22,7 @@ const CURRENT_DIR =
 
 const DEFAULT_PORT = Number(process.env.PORT) || 3000;
 const DEFAULT_IS_PROD = process.env.NODE_ENV === 'production';
+const FALLBACK_GEMINI_KEY = '';
 
 function createAiClient() {
   return new GoogleGenAI({
@@ -209,6 +210,43 @@ app.get('/api/config/gemini', (_req, res) => {
     maskedKey: maskApiKey(current),
     envPath: path.basename(resolveEnvFilePath()),
   });
+});
+
+// Pre-warm AI client check & expose local PhD Knowledge Base folder for 1-click localhost import
+app.get('/api/warmup', (_req, res) => {
+  res.json({ ok: true, keyConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()) });
+});
+
+app.get('/api/local-kb', (_req, res) => {
+  const candidates = [
+    path.resolve(process.cwd(), '..', 'Japan-phd', 'presentation', 'v8', 'knowledge base'),
+    'd:\\Antigravity Project\\Japan-phd\\presentation\\v8\\knowledge base',
+  ];
+  const kbDir = candidates.find((dir) => fs.existsSync(dir));
+  if (!kbDir) {
+    res.json({ files: [], directory: null });
+    return;
+  }
+
+  try {
+    const files = fs
+      .readdirSync(kbDir)
+      .filter((name) => /\.(md|txt)$/i.test(name))
+      .sort()
+      .map((name) => {
+        const fullPath = path.join(kbDir, name);
+        const content = fs.readFileSync(fullPath, 'utf8').trim();
+        return {
+          title: name.replace(/\.(md|txt)$/i, '').replace(/_/g, ' '),
+          sourceType: 'prep_note' as const,
+          content,
+        };
+      })
+      .filter((item) => item.content.length > 0);
+    res.json({ files, directory: kbDir });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read local KB' });
+  }
 });
 
 app.post('/api/config/gemini', async (req, res) => {
@@ -851,6 +889,7 @@ ${contextBlock}`;
       contents: contentsPayload,
       config: {
         systemInstruction,
+        maxOutputTokens: hasScreenImage ? 720 : 380,
         thinkingConfig: disableThinking ? { thinkingBudget: 0 } : { thinkingLevel: ThinkingLevel.LOW },
       },
     });

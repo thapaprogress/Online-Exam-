@@ -192,6 +192,7 @@ export async function startDualAudioCapture(params: {
   onMicPcmChunk: (base64Pcm16k: string) => void;
   onTabPcmChunk: (base64Pcm16k: string) => void;
   onInterviewerSpeechChange?: (speaking: boolean) => void;
+  onAudioLevels?: (levels: { mic: number; tab: number }) => void;
   onTabTrackEnded?: () => void;
   onDisplayStreamChange?: (stream: MediaStream | null) => void;
 }): Promise<ActiveAudioCapture> {
@@ -247,6 +248,20 @@ export async function startDualAudioCapture(params: {
   // Client-side RMS Voice Activity Detector (VAD) for interviewer speech end-pointing (~900ms silence)
   let isInterviewerSpeaking = false;
   let silenceSinceMs = 0;
+  let lastMicLevel = 0;
+  let lastTabLevel = 0;
+  let lastLevelEmitAt = 0;
+
+  const emitLevels = (micRms?: number, tabRms?: number) => {
+    if (!params.onAudioLevels) return;
+    if (typeof micRms === 'number') lastMicLevel = Math.min(1, micRms * 10);
+    if (typeof tabRms === 'number') lastTabLevel = Math.min(1, tabRms * 10);
+    const now = performance.now();
+    if (now - lastLevelEmitAt >= 90) {
+      lastLevelEmitAt = now;
+      params.onAudioLevels({ mic: lastMicLevel, tab: hasTabAudio ? lastTabLevel : 0 });
+    }
+  };
 
   const resetVad = () => {
     silenceSinceMs = 0;
@@ -285,6 +300,8 @@ export async function startDualAudioCapture(params: {
   micProcessor.onaudioprocess = (event) => {
     if (stopped) return;
     const channelData = event.inputBuffer.getChannelData(0);
+    const rms = computeRms(channelData);
+    emitLevels(rms, undefined);
     if (!hasTabAudio) {
       evaluateVadFrame(channelData);
     }
@@ -336,6 +353,7 @@ export async function startDualAudioCapture(params: {
     tabProcessor.onaudioprocess = (event) => {
       if (stopped) return;
       const channelData = event.inputBuffer.getChannelData(0);
+      emitLevels(undefined, computeRms(channelData));
       evaluateVadFrame(channelData);
       const pcm16k = downsampleTo16k(channelData, audioCtx.sampleRate);
       params.onTabPcmChunk(float32ToPcm16Base64(pcm16k));
